@@ -12,6 +12,7 @@
 <script src="vendor/react-dom.production.min.js" integrity="sha512-MOCpqoRoisCTwJ8vQQiciZv0qcpROCidek3GTFS6KTk2+y7munJIlKCVkFCYY+p3ErYFXCjmFjnfTTRSC1OHWQ==" crossorigin="anonymous" referrerpolicy="no-referrer"></script>
 
 <style>
+[data-bz-role="gantt-edge"][hidden] { display: none; }
 *,*::before,*::after{box-sizing:border-box;margin:0;padding:0}
 html,body,#root{height:100%;overflow:hidden}
 .app-root{height:100vh;height:100dvh}
@@ -554,7 +555,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.51';
+const APP_VERSION = '5.52';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -2483,6 +2484,9 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
 
   const iStyle={background:C.surface2,border:"1px solid "+C.border,borderRadius:3,color:C.text,
     padding:"6px 9px",fontSize:13,fontFamily:"inherit",width:"100%",outline:"none",boxSizing:"border-box"};
+  const dateActionStyle={justifySelf:"start",padding:"4px 0",border:0,background:"none",
+    color:planSpan?C.text:C.textDim,fontSize:13,fontFamily:"inherit",textAlign:"left",
+    textDecoration:"underline",textUnderlineOffset:2,cursor:planSpan?"pointer":"default"};
 
   function doCreate(){
     if(creating)return;
@@ -2952,8 +2956,8 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
         exportError&&e('div',{role:'alert',style:{gridColumn:'1 / -1',color:'#b42318',fontSize:12}},exportError),
         e(FG,{label:"Zeitraum Von"},e("input",{style:iStyle,type:"date",value:from,onChange:ev=>setFrom(ev.target.value)})),
         e(FG,{label:"Zeitraum Bis"},e("input",{style:iStyle,type:"date",value:to,onChange:ev=>setTo(ev.target.value)})),
-        e("button",{type:"button",disabled:!planSpan,onClick:()=>setFrom(planSpan.start),style:{...iStyle,cursor:"pointer"}},"Bauanfang übernehmen"),
-        e("button",{type:"button",disabled:planSpan==null,onClick:()=>setTo(planSpan.end),style:{...iStyle,cursor:"pointer"}},"Bauende übernehmen"),
+        e("button",{type:"button",disabled:!planSpan,onClick:()=>setFrom(planSpan.start),style:dateActionStyle},"Bauanfang übernehmen"),
+        e("button",{type:"button",disabled:!planSpan,onClick:()=>setTo(planSpan.end),style:dateActionStyle},"Bauende übernehmen"),
         e(FG,{label:"Format"},
           e("select",{style:iStyle,value:paperSize,onChange:ev=>setPaperSize(ev.target.value)},
             e("option",{value:"A4"},"A4"),
@@ -10347,17 +10351,34 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   const[labelW,setLabelW]=useState(()=>loadPref("labelW",window.innerWidth<=640?200:LABEL_W));useEffect(()=>{savePref("labelW",labelW);},[labelW]);
   const labelWRef=useRef(labelW);
   const hRef=useRef(null),lRef=useRef(null),scrolled=useRef(false),titleRef=useRef(null);
-  const [timeViewport,setTimeViewport]=useState({left:0,right:0});
-  function readTimeViewport(el){
-    const left=el.scrollLeft,right=left+el.clientWidth;
-    setTimeViewport(prev=>prev.left===left&&prev.right===right?prev:{left,right});
+  const edgeViewport=useRef({left:null,width:null});
+  function updateGanttEdges(el,force=false){
+    const left=el.scrollLeft,width=el.clientWidth,right=left+width;
+    const previous=edgeViewport.current;
+    if(!force&&previous.left===left&&previous.width===width)return;
+    if(previous.width!==width)el.style.setProperty("--gantt-viewport-width",width+"px");
+    edgeViewport.current={left,width};
+    // Sticky position follows the scroll container. Only marker visibility needs a JS update.
+    for(const lane of el.querySelectorAll("[data-gantt-edge-lane]")){
+      let nearestLeft=null,nearestRight=null,leftEnd=-Infinity,rightStart=Infinity;
+      for(const marker of lane.children){
+        const boundary=Number(marker.dataset.boundary);
+        if(marker.dataset.side==="left"){
+          if(boundary<=left&&boundary>leftEnd){nearestLeft=marker;leftEnd=boundary;}
+        }else if(boundary>=right&&boundary<rightStart){
+          nearestRight=marker;rightStart=boundary;
+        }
+      }
+      for(const marker of lane.children){
+        marker.toggleAttribute("hidden",!width||(marker!==nearestLeft&&marker!==nearestRight));
+      }
+    }
   }
   useLayoutEffect(()=>{
     const el=hRef.current;
     if(!el)return;
-    const observer=new ResizeObserver(()=>readTimeViewport(el));
+    const observer=new ResizeObserver(()=>updateGanttEdges(el));
     observer.observe(el);
-    readTimeViewport(el);
     return()=>observer.disconnect();
   },[]);
   const projectLastLeftRef=useRef(-1),projectAnchorSaveRef=useRef(0);
@@ -10452,6 +10473,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   // Falls das Layout noch nicht steht (clientWidth/Scroll 0), beim nächsten Render erneut versuchen.
   // Vor dem ersten Paint: gespeicherte Position (Anker, geteilt mit Portfolio) oder „heute".
   useLayoutEffect(()=>{if(scrolled.current)return;const el=hRef.current;if(!el)return;const anchor=loadPref("anchorISO",null);let target=null;if(anchor)target=Math.max(0,anchorISOToScroll(weeks,cellW,daysPerWeek,anchor));else if(todayIdx>=0)target=Math.max(0,todayIdx*cellW-el.clientWidth/2);if(target===null)return;el.scrollLeft=target;if(el.scrollLeft>0||target===0)scrolled.current=true;});
+  useLayoutEffect(()=>{if(hRef.current)updateGanttEdges(hRef.current,true);});
   useEffect(()=>{if(editTitle&&titleRef.current)titleRef.current.focus();},[editTitle]);
 
   const rowsRef=useRef([]);
@@ -10711,7 +10733,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   }
   function onRightScroll(ev){
     const el=ev.currentTarget;
-    if(el.scrollLeft!==timeViewport.left)readTimeViewport(el);
+    updateGanttEdges(el);
     if(projectScrollMasterRef.current==="left")projectScrollPulse("left",false);
     else{
       projectScrollPulse("right",false);
@@ -11040,11 +11062,13 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
           e("button",{onClick:()=>setShowExportMenu(m=>!m),title:"Projekteinstellungen und Export","aria-label":"Projekteinstellungen",
             style:{width:32,height:32,padding:0,borderRadius:4,border:"1px solid "+(showExportMenu?C.accent:C.border2),background:showExportMenu?C.accentBg:C.surface,color:showExportMenu?C.accent:C.textMid,fontSize:19,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}},"⚙"),
           showExportMenu&&e("div",{style:{position:"absolute",top:"calc(100% + 6px)",right:0,background:C.surface,border:"1px solid "+C.border2,borderRadius:6,boxShadow:"0 6px 24px rgba(0,0,0,.18)",zIndex:200,minWidth:270,overflow:"hidden"}},
-            !moduleActive&&e("button",{onClick:exportProjectXml,style:menuItemStyle},"Projektdatei exportieren (.xml)"),
             onMeta&&e("button",{onMouseDown:ev=>{ev.preventDefault();setShowExportMenu(false);onMeta();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"📝"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"Meta")),
             onAccess&&e("button",{onMouseDown:ev=>{ev.preventDefault();setShowExportMenu(false);onAccess();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🔐"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"Zugänge")),
             onKiSettings&&e("button",{onClick:()=>{setShowExportMenu(false);onKiSettings();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🤖"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"KI-Einstellungen")),
-            onPlanDocuments&&e("button",{onClick:()=>{setShowExportMenu(false);onPlanDocuments();},title:hasPlanDocuments?"Bauzeitenplan mithilfe von LV und Baubeschreibung erstellen":"Zuerst LV oder Baubeschreibung hochladen",style:{...menuItemStyle,borderBottom:"none",opacity:hasPlanDocuments?1:.48}},e("span",{style:{width:28,flexShrink:0,fontSize:17,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🗓️✨"),e("span",{style:{fontSize:12,fontWeight:600,color:hasPlanDocuments?C.text:C.textDim}},"Bauzeitenplan aus Dokumenten"))
+            onPlanDocuments&&e("button",{onClick:()=>{setShowExportMenu(false);onPlanDocuments();},title:hasPlanDocuments?"Bauzeitenplan mithilfe von LV und Baubeschreibung erstellen":"Zuerst LV oder Baubeschreibung hochladen",style:{...menuItemStyle,borderBottom:moduleActive?"none":menuItemStyle.borderBottom,opacity:hasPlanDocuments?1:.48}},e("span",{style:{width:28,flexShrink:0,fontSize:17,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🗓️✨"),e("span",{style:{fontSize:12,fontWeight:600,color:hasPlanDocuments?C.text:C.textDim}},"Bauzeitenplan aus Dokumenten")),
+            !moduleActive&&e("button",{onClick:exportProjectXml,style:{...menuItemStyle,borderBottom:"none"}},
+              e("span",{"aria-hidden":"true",style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"📤"),
+              e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"Projektdatei exportieren (.xml)"))
           )
         ),
         // Gleicher rechter Ausgleich wie in Bauleiter- und Teamansicht: Logo und
@@ -11348,13 +11372,6 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
               const todayD0=new Date(); todayD0.setUTCHours(0,0,0,0);
               const segCount = renderItems.length;
               const bars=renderItems.map(item=>ganttBarGeometry(weeks,cellW,daysPerWeek,item));
-              const nearest={left:-1,right:-1};
-              if(timeViewport.right>timeViewport.left){
-                bars.forEach((bar,i)=>{
-                  if(bar.right<=timeViewport.left && (nearest.left<0||bar.right>bars[nearest.left].right))nearest.left=i;
-                  if(bar.left>=timeViewport.right && (nearest.right<0||bar.left<bars[nearest.right].left))nearest.right=i;
-                });
-              }
 
               // Drag-Tooltip nur wenn aktiv
               const isDraggingThis = dragPreview&&dragPreview.id===v.id;
@@ -11366,25 +11383,27 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                 // Einzelne Einfügelinie an der Drop-Stelle (oben ODER unten)
                 rowDragOver&&rowDragOver.id===v.id&&rowDragOver.pos==="top"&&e("div",{style:{position:"absolute",top:-1,left:0,right:0,height:2,background:C.accent,zIndex:15,pointerEvents:"none"}}),
                 rowDragOver&&rowDragOver.id===v.id&&rowDragOver.pos==="bottom"&&e("div",{style:{position:"absolute",bottom:-1,left:0,right:0,height:2,background:C.accent,zIndex:15,pointerEvents:"none"}}),
+                // Die Sticky-Spur belegt keinen Platz im Gitternetz.
+                bars.length>0&&e("div",{"data-gantt-edge-lane":"",
+                  style:{position:"sticky",left:0,width:"var(--gantt-viewport-width, 0px)",
+                    marginRight:"calc(-1 * var(--gantt-viewport-width, 0px))",height:0,flexShrink:0,
+                    alignSelf:"flex-start",zIndex:7,pointerEvents:"none"}},
+                  renderItems.flatMap((item,i)=>["left","right"].map(side=>{
+                    const left=side==="left",height=item.isParent?8:ROW_H-16,width=12;
+                    const pct=item.isParent?swipeIst:getSegmentIstPct(v,item.segIdx,swipeIst);
+                    return e("svg",{key:i+side,"data-bz-role":"gantt-edge","data-side":side,"data-task-id":v.id,
+                      "data-boundary":left?bars[i].right:bars[i].left,
+                      viewBox:"0 0 "+width+" "+height,width,height,role:"img","aria-label":v.name+(left?" liegt links":" liegt rechts"),
+                      style:{position:"absolute",left:left?2:undefined,right:left?undefined:2,top:item.isParent?(ROW_H-20)/2+4:8}},
+                      e("polygon",{points:left?`11,1 1,${height/2} 11,${height-1}`:`1,1 11,${height/2} 1,${height-1}`,
+                        fill:color,fillOpacity:item.isParent?.85:.10+.85*pct/100,stroke:color,strokeOpacity:.5,strokeLinejoin:"round"}));
+                  }))),
                 // Gitternetz
                 weeks.map((_,i)=>!dayView
                   ?e("div",{key:i,style:{width:cellW,height:"100%",flexShrink:0,borderRight:"1px solid "+C.border2,background:ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now)}})
                   :e("div",{key:i,style:{width:cellW,height:"100%",flexShrink:0,borderRight:"1px solid "+C.border2,display:"flex",background:ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now)}},
                       (showWeekends?[0,1,2,3,4,5,6]:[0,1,2,3,4]).map(d=>e("div",{key:d,style:{width:dayW,height:"100%",borderRight:d<(daysPerWeek-1)?"1px solid rgba(0,0,0,.05)":"none"}})))),
                 // ── BALKEN: pro Render-Item einen ──
-                ...["left","right"].map(side=>{
-                  const i=nearest[side];
-                  if(i<0)return null;
-                  const item=renderItems[i],left=side==="left";
-                  const height=item.isParent?8:ROW_H-16,width=12;
-                  const pct=item.isParent?swipeIst:getSegmentIstPct(v,item.segIdx,swipeIst);
-                  return e("svg",{key:side,"data-bz-role":"gantt-edge","data-side":side,"data-task-id":v.id,
-                    viewBox:"0 0 "+width+" "+height,width,height,role:"img","aria-label":v.name+(left?" liegt links":" liegt rechts"),
-                    style:{position:"absolute",left:left?timeViewport.left+2:timeViewport.right-width-2,
-                      top:item.isParent?(ROW_H-20)/2+4:8,zIndex:7,pointerEvents:"none"}},
-                    e("polygon",{points:left?`11,1 1,${height/2} 11,${height-1}`:`1,1 11,${height/2} 1,${height-1}`,
-                      fill:color,fillOpacity:item.isParent?.85:.10+.85*pct/100,stroke:color,strokeOpacity:.5,strokeLinejoin:"round"}));
-                }),
                 ...renderItems.map((item, idx)=>{
                   const startD=parseISO(item.start);
                   const geometry=bars[idx];
