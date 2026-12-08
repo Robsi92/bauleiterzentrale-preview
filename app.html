@@ -554,7 +554,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.50';
+const APP_VERSION = '5.51';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -1435,11 +1435,26 @@ function pdfCanvasBlob(canvas, mime, quality) {
 async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
   const probe = new J({ orientation: opts.orientation, unit: 'mm', format: opts.format, compress: true, putOnlyUsedFonts: true });
   const pw = probe.internal.pageSize.getWidth(), ph = probe.internal.pageSize.getHeight();
-  const M = 8, availW = pw - 2 * M, availH = ph - 2 * M;
-  const ar = sourceCanvas.height / sourceCanvas.width;
+  const M = opts.trim ? Math.max(3, Math.min(8, Math.min(pw, ph) * .015)) : 8;
+  const availW = pw - 2 * M, availH = ph - 2 * M;
+  const ar = opts.vector ? opts.vector.height / opts.vector.width : sourceCanvas.height / sourceCanvas.width;
   let mmW = availW, mmH = availW * ar;
   if (mmH > availH) { mmH = availH; mmW = availH / ar; }
-  const ox = (pw - mmW) / 2, oy = (ph - mmH) / 2;
+  const ox = opts.trim ? M : (pw - mmW) / 2, oy = opts.trim ? M : (ph - mmH) / 2;
+  const resultFormat = opts.trim ? [mmW + 2 * M, mmH + 2 * M] : opts.format;
+  const newDoc = () => new J({ orientation: opts.trim ? (mmW >= mmH ? 'landscape' : 'portrait') : opts.orientation, unit: 'mm', format: resultFormat, compress: true, putOnlyUsedFonts: true, precision: 4 });
+  if(opts.vector){
+    const doc = newDoc();
+    const pen = projectPdfPen(doc, ox, oy, mmW / opts.vector.width);
+    pen.save();
+    pen.rect(0, 0, opts.vector.width, opts.vector.height);
+    pen.clip();
+    opts.vector.paint(pen);
+    pen.restore();
+    const bytes = doc.output('arraybuffer').byteLength;
+    if(bytes <= PDF_MAX_BYTES)return {doc,bytes,format:'vector'};
+    sourceCanvas = sourceCanvas();
+  }
   // Erst verlustfrei bei 300 dpi. Nur wenn die komplette PDF noch zu groß ist,
   // folgen hochwertige JPEG-Stufen; Auflösung wird erst danach behutsam reduziert.
   const candidates = [
@@ -1463,7 +1478,7 @@ async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
     const imageCanvas = pdfCanvasAtDpi(sourceCanvas, mmW, mmH, c.dpi);
     const blob = await pdfCanvasBlob(imageCanvas, c.mime, c.quality);
     const imageBytes = new Uint8Array(await blob.arrayBuffer());
-    const doc = new J({ orientation: opts.orientation, unit: 'mm', format: opts.format, compress: true, putOnlyUsedFonts: true });
+    const doc = newDoc();
     doc.addImage(imageBytes, c.format, ox, oy, mmW, mmH, undefined, c.format === 'PNG' ? 'SLOW' : 'FAST');
     const bytes = doc.output('arraybuffer').byteLength;
     const result = { doc, bytes, dpi: c.dpi, format: c.format, quality: c.quality };
@@ -1473,7 +1488,174 @@ async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
   if (smallest && smallest.bytes <= PDF_MAX_BYTES) return smallest;
   throw new Error('Der gewählte Inhalt lässt sich nicht unter 5 MB komprimieren');
 }
+// Der Projektplan nutzt dieselben Zeichenbefehle für PDF-Pfade und den Raster-Fallback.
+function projectPdfPen(doc, left, top, unit){
+  let state={x:left,y:top,sx:unit,sy:unit,fillStyle:'#000',strokeStyle:'#000',lineWidth:1,
+    globalAlpha:1,font:'10px sans-serif',dash:[]};
+  const stack=[],opacity=new Map(),colors=new Map();
+  let path=[];
+  const x = value => state.x + value * state.sx;
+  const y = value => state.y + value * state.sy;
+  const nativeText=/^[ -~\u00a0-\u00ff€„“”‘’‚–—…™•œŒŠšŽžŸ]*$/u;
+  let textCanvas;
+  function ink(stroke){
+    const style=stroke?state.strokeStyle:state.fillStyle;
+    if(!colors.has(style)){
+      const rgba=/^rgba\((\d+),\s*(\d+),\s*(\d+),\s*([\d.]+)\)$/.exec(style);
+      colors.set(style,rgba?{color:rgba.slice(1,4).map(Number),alpha:+rgba[4]}
+        :{color:[style.slice(0,7)],alpha:style.length===9?parseInt(style.slice(7),16)/255:1});
+    }
+    const paint=colors.get(style),alpha=Math.round(state.globalAlpha*paint.alpha*1000)/1000;
+    if(!opacity.has(alpha))opacity.set(alpha,new doc.GState({opacity:alpha,'stroke-opacity':alpha}));
+    doc.setGState(opacity.get(alpha));
+    if(stroke){
+      doc.setDrawColor(...paint.color);
+      doc.setLineWidth(state.lineWidth*state.sy);
+      doc.setLineDashPattern(state.dash.map(d=>d*state.sy),0);
+    }else{
+      doc.setFillColor(...paint.color);
+      doc.setTextColor(...paint.color);
+    }
+  }
+  function font(){
+    const size=+(/([\d.]+)px/.exec(state.font)?.[1]||10);
+    const bold=/bold|[6-9]00/.test(state.font),italic=state.font.includes('italic');
+    doc.setFont(state.font.includes('ui-monospace')?'courier':'helvetica',
+      (bold?'bold':'')+(italic?'italic':'')||'normal');
+    doc.setFontSize(size*state.sy*72/25.4);
+    return size;
+  }
+  const pen={
+    save(){stack.push({...state});doc.saveGraphicsState();},
+    restore(){state=stack.pop();doc.restoreGraphicsState();},
+    translate(dx,dy){state.x=x(dx);state.y=y(dy);},
+    scale(sx,sy){state.sx*=sx;state.sy*=sy;},
+    beginPath(){path=[];},
+    moveTo(a,b){path.push({op:'m',c:[x(a),y(b)]});},
+    lineTo(a,b){path.push({op:'l',c:[x(a),y(b)]});},
+    bezierCurveTo(a,b,c,d,ex,ey){path.push({op:'c',c:[x(a),y(b),x(c),y(d),x(ex),y(ey)]});},
+    closePath(){path.push({op:'h'});},
+    rect(a,b,w,h){this.moveTo(a,b);this.lineTo(a+w,b);this.lineTo(a+w,b+h);this.lineTo(a,b+h);this.closePath();},
+    roundRect(a,b,w,h,r){
+      r=Math.min(r,w/2,h/2);const k=r*.55228475;
+      this.beginPath();this.moveTo(a+r,b);this.lineTo(a+w-r,b);
+      this.bezierCurveTo(a+w-r+k,b,a+w,b+r-k,a+w,b+r);this.lineTo(a+w,b+h-r);
+      this.bezierCurveTo(a+w,b+h-r+k,a+w-r+k,b+h,a+w-r,b+h);this.lineTo(a+r,b+h);
+      this.bezierCurveTo(a+r-k,b+h,a,b+h-r+k,a,b+h-r);this.lineTo(a,b+r);
+      this.bezierCurveTo(a,b+r-k,a+r-k,b,a+r,b);this.closePath();
+    },
+    arc(a,b,r){this.roundRect(a-r,b-r,2*r,2*r,r);}, // im Plan nur Vollkreise
+    clip(){doc.path(path).clip().discardPath();},
+    fill(){ink(false);doc.path(path).fill();},
+    stroke(){ink(true);doc.path(path).stroke();},
+    fillRect(a,b,w,h){ink(false);doc.rect(x(a),y(b),w*state.sx,h*state.sy,'F');},
+    strokeRect(a,b,w,h){ink(true);doc.rect(x(a),y(b),w*state.sx,h*state.sy,'S');},
+    setLineDash(dash){state.dash=dash;},
+    measureText(text){
+      text=String(text??'');
+      if(nativeText.test(text)){
+        font();
+        return {width:doc.getTextWidth(text)/state.sy};
+      }
+      textCanvas ||= document.createElement('canvas');
+      const ctx=textCanvas.getContext('2d');
+      ctx.font=state.font;
+      return ctx.measureText(text);
+    },
+    fillText(text,a,b){
+      text=String(text??'');if(!text)return;
+      const size=font();ink(false);
+      if(nativeText.test(text)){
+        doc.text(text,x(a),y(b),{horizontalScale:state.sx/state.sy});
+        return;
+      }
+      // Einzelne Zeichen außerhalb der PDF-Standardschriften hochauflösend einbetten.
+      const width=this.measureText(text).width+4,height=size*2+4,scale=4;
+      const baseline=size*1.35;
+      textCanvas.width=Math.ceil(width*scale);textCanvas.height=Math.ceil(height*scale);
+      const ctx=textCanvas.getContext('2d');
+      ctx.scale(scale,scale);ctx.font=state.font;ctx.fillStyle=state.fillStyle;
+      ctx.fillText(text,2,baseline);
+      doc.addImage(textCanvas.toDataURL('image/png'),'PNG',x(a-2),y(b-baseline),width*state.sx,height*state.sy,undefined,'FAST');
+    },
+    drawImage(img,a,b,w,h){
+      const logo=document.createElement('canvas');
+      logo.width=Math.min(img.naturalWidth,Math.ceil(w*4));
+      logo.height=Math.min(img.naturalHeight,Math.ceil(h*4));
+      logo.getContext('2d').drawImage(img,0,0,logo.width,logo.height);
+      doc.addImage(logo.toDataURL('image/png'),'PNG',x(a),y(b),w*state.sx,h*state.sy,undefined,'FAST');
+    }
+  };
+  for(const name of ['fillStyle','strokeStyle','globalAlpha','font','lineWidth']){
+    Object.defineProperty(pen,name,{get:()=>state[name],set:value=>{state[name]=value;}});
+  }
+  return pen;
+}
 function pdfSizeMB(bytes) { return (bytes / 1000000).toFixed(2).replace('.', ',') + ' MB'; }
+
+// MSPDI: Die Gliederungsnummern folgen der Gantt-Reihenfolge, die UID verknüpft Vorgänger.
+function buildProjectXml(name, vorgaenge){
+  const rows=buildVisibleRows(vorgaenge,new Set());
+  if(!rows.length)throw new Error('Der Bauzeitenplan enthält keine Vorgänge.');
+  if(rows.length!==vorgaenge.length)throw new Error('Die Vorgangsgliederung ist ungültig.');
+  const uids=new Map(rows.map((v,i)=>[String(v.id),i+1]));
+  const xmlChars={'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&apos;'};
+  function field(tag,value){
+    const clean=Array.from(String(value??'')).filter(c=>{
+      const cp=c.codePointAt(0);
+      return cp===9||cp===10||cp===13||(cp>=32&&cp<=0xd7ff)||(cp>=0xe000&&cp<=0xfffd)||cp>=0x10000;
+    }).join('');
+    return '<'+tag+'>'+clean.replace(/[&<>"']/g,c=>xmlChars[c])+'</'+tag+'>';
+  }
+  const startTime='08:00:00',finishTime='16:00:00',minutesPerDay=480;
+  const startDate=date=>date+'T'+startTime;
+  const finishDate=date=>date+'T'+finishTime;
+  let projectStart=null,projectEnd=null;
+  const outline=[];
+  const links={EA:1,AA:3,EE:0};
+  const tasks=rows.map((v,i)=>{
+    const level=v._depth+1;
+    outline.length=level;
+    outline[level-1]=(outline[level-1]||0)+1;
+    const group=deriveParent(v,vorgaenge);
+    const milestone=!group&&!!v.istTermin;
+    const first=group?group.start:getFirstStart(v);
+    const last=group?toISO(calcEnd(group.start,group.dauer)):milestone?first:getLastEnd(v);
+    const start=startDate(first),finish=milestone?start:finishDate(last);
+    projectStart=projectStart==null||start<projectStart?start:projectStart;
+    projectEnd=projectEnd==null||finish>projectEnd?finish:projectEnd;
+    const days=Math.round((parseISO(last)-parseISO(first))/86400000)+1;
+    const duration='PT'+(milestone?0:days*8)+'H0M0S';
+    const percent=Math.max(0,Math.min(100,Math.round((group?group.ist:v.ist)||0)));
+    const predecessors=normVorgList(v.vorgaenger).flatMap(dep=>{
+      const uid=uids.get(String(dep.id));
+      if(uid==null||uid===i+1)return [];
+      return '<PredecessorLink>'+field('PredecessorUID',uid)+field('Type',links[dep.typ]??1)
+        +field('LinkLag',dep.lag*14400)+field('LagFormat',8)+'</PredecessorLink>';
+    }).join('');
+    const segments=getSegments(v);
+    const segmentNotes=!group&&segments.length>1?segments.map(s=>s.start+' bis '+toISO(calcEnd(s.start,s.dauer))).join('\n'):'';
+    const notes=[v.kommentar,segmentNotes&&'Teilabschnitte:\n'+segmentNotes].filter(Boolean).join('\n\n');
+    return '<Task>'+field('UID',i+1)+field('ID',i+1)+field('Name',v.name)
+      +field('Active',1)+field('Manual',1)+field('OutlineNumber',outline.join('.'))+field('OutlineLevel',level)
+      +field('Start',start)+field('Finish',finish)+field('Duration',duration)+field('DurationFormat',7)
+      +field('Milestone',milestone?1:0)+field('Summary',group?1:0)+field('PercentComplete',percent)
+      +(notes?field('Notes',notes):'')+predecessors
+      +field('ManualStart',start)+field('ManualFinish',finish)+field('ManualDuration',duration)+'</Task>';
+  });
+  const days=Array.from({length:7},(_,i)=>'<WeekDay>'+field('DayType',i+1)+field('DayWorking',1)
+    +'<WorkingTimes><WorkingTime>'+field('FromTime',startTime)+field('ToTime',finishTime)
+    +'</WorkingTime></WorkingTimes></WeekDay>').join('');
+  const title=name||'Bauzeitenplan';
+  return '<?xml version="1.0" encoding="UTF-8"?>\n<Project xmlns="http://schemas.microsoft.com/project">'
+    +field('SaveVersion',14)+field('Name',dateiTeil(title,'Bauzeitenplan',100)+'.xml')+field('Title',title)
+    +field('ScheduleFromStart',1)+field('StartDate',projectStart)+field('FinishDate',projectEnd)
+    +field('CalendarUID',1)+field('DefaultStartTime',startTime)+field('DefaultFinishTime',finishTime)
+    +field('MinutesPerDay',minutesPerDay)+field('MinutesPerWeek',7*minutesPerDay)+field('DaysPerMonth',30)
+    +'<Calendars><Calendar><UID>1</UID><Name>Kalendertage</Name><IsBaseCalendar>1</IsBaseCalendar>'
+    +'<BaseCalendarUID>-1</BaseCalendarUID><WeekDays>'+days+'</WeekDays></Calendar></Calendars>'
+    +'<Tasks>'+tasks.join('\n')+'</Tasks></Project>';
+}
 
 function PdfModalPortfolio({ projekte, weeks, cellW, showWeekends, showToday=true, auslMode, colorNames, logoData, qrUrl, bauleiter, fileBase, detailsDefault, teamMode, teamRows, onClose, showToast }) {
   // Logo vorab laden
@@ -2292,8 +2474,10 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
   const _defRange=getDefaultExportRange();
   const[from,setFrom]=useState(_defRange.from);
   const[to,setTo]=useState(_defRange.to);
+  const planSpan=getProjektSpanne(vorgaenge);
   const[orient,setOrient]=useState("landscape");  // "landscape"|"portrait"
   const[paperSize,setPaperSize]=useState("A1");   // "A4"|"A3"|"A2"|"A1"|"A0"
+  const[trim,setTrim]=useState(false);
   const[creating,setCreating]=useState(false);
   const[exportError,setExportError]=useState('');
 
@@ -2303,16 +2487,17 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
   function doCreate(){
     if(creating)return;
     setExportError('');
+    if(!from||!to||from>to){setExportError('Bitte einen gültigen Zeitraum auswählen.');return;}
     const exportNow=new Date();
     setCreating(true);
 
     setTimeout(async ()=>{
       try {
-      const fromD=parseISO(snapMonday(from));
-      const toD=parseISO(snapMonday(to)); toD.setUTCDate(toD.getUTCDate()+6);
-      const filtWeeks=weeks.filter(w=>w.monday>=fromD&&w.monday<=toD);
+      const fromD=parseISO(from),toD=parseISO(to);
+      const firstWeek=parseISO(snapMonday(from)),lastWeek=parseISO(snapMonday(to));
+      const filtWeeks=weeks.filter(w=>w.monday>=firstWeek&&w.monday<=lastWeek);
       if(!filtWeeks.length)throw new Error('Keine Wochen im gewählten Zeitraum');
-      const filtRows=vorgaenge.filter(v=>{
+      const filtRows=buildVisibleRows(vorgaenge,new Set()).filter(v=>{
         return ganttRenderItems(v,vorgaenge).some(s=>calcEnd(s.start,s.dauer)>=fromD&&parseISO(s.start)<=toD);
       });
 
@@ -2334,6 +2519,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const canvasW=LW+filtWeeks.length*pdfCellW;
       const canvasH=TOTAL_HDR+filtRows.length*RH;
 
+      function rasterize(){
       // Lange Pläne dürfen die Canvas-Limits (insbesondere auf iOS) nicht überschreiten.
       const isIOS=/iPad|iPhone|iPod/.test(navigator.userAgent||'')||(navigator.platform==='MacIntel'&&navigator.maxTouchPoints>1);
       const maxDim=isIOS?4096:16384,maxArea=isIOS?16000000:60000000;
@@ -2343,6 +2529,10 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const ctx=cv.getContext("2d");
       if(!ctx)throw new Error('Nicht genügend Grafikspeicher für diesen Plan. Bitte den Exportzeitraum verkleinern.');
       ctx.scale(SCALE,SCALE);
+      paint(ctx);
+      return cv;
+      }
+      function paint(ctx){
       const fitLabel=(text,width)=>{
         if(width<=0)return '';
         if(ctx.measureText(text).width<=width)return text;
@@ -2375,7 +2565,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const ts=titleStyle||{fontSize:14,color:C.accent,bold:true,italic:false};
       ctx.fillStyle=ts.color||C.accent;
       ctx.font=(ts.italic?"italic ":"")+(ts.bold?"700":"400")+" "+ts.fontSize+"px ui-monospace,SFMono-Regular,Menlo,monospace";
-      ctx.fillText(projName||"BAUZEITENPLAN",titleStartX,28);
+      ctx.fillText(fitLabel(projName||"BAUZEITENPLAN",canvasW-titleStartX-10),titleStartX,28);
       // Datums-Info (klein, darunter)
       ctx.fillStyle=C.textDim; ctx.font="9px -apple-system,BlinkMacSystemFont,system-ui,sans-serif";
       ctx.fillText("Zeitraum: "+fmtFull(fromD)+" – "+fmtFull(toD)+"   ·   Erstellt: "+fmtFull(new Date())+"   ·   KW "+getISOWeek(new Date())+"   ·   App v"+APP_VERSION,titleStartX,48);
@@ -2396,7 +2586,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const sRowMidY=TITLE_H+STATS_H/2;
       let agX2=10;
       pdfAGs.forEach(ag=>{
-        const col=agColors[ag]||"#888";
+        const col=agColors[ag]||"#888888";
         ctx.font="bold 9px -apple-system,BlinkMacSystemFont,system-ui,sans-serif";
         const tw=ctx.measureText(ag).width;
         const pillW=tw+20;
@@ -2455,9 +2645,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       ctx.fill();
       // Füllung (nur bis Prozentwert)
       if(pdfSt.avg>0){
-        const bfGrad=ctx.createLinearGradient(bfBarX,0,bfBarX+bfBarW,0);
-        bfGrad.addColorStop(0,"#93c5fd"); bfGrad.addColorStop(1,"#86efac");
-        ctx.fillStyle=bfGrad;
+        ctx.fillStyle="#86efac";
         ctx.beginPath();
         if(ctx.roundRect)ctx.roundRect(bfBarX,sRowMidY-bfBarH/2,bfFillW,bfBarH,3);else ctx.rect(bfBarX,sRowMidY-bfBarH/2,bfFillW,bfBarH);
         ctx.fill();
@@ -2552,7 +2740,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       // ── Zeilen ──
       filtRows.forEach((v,ri)=>{
         const rowY=TOTAL_HDR+ri*RH;
-        const color=agColors[v.ag]||"#888";
+        const color=agColors[v.ag]||"#888888";
 
         if(ri%2===1){ctx.fillStyle="rgba(0,0,0,.025)";ctx.fillRect(0,rowY,canvasW,RH);}
         if(todayIdx>=0){ctx.fillStyle="rgba(22,163,74,.026)";ctx.fillRect(LW+todayIdx*pdfCellW,rowY,pdfCellW,RH);}
@@ -2571,10 +2759,8 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
         // Name in AG-Farbe
         const ls=labelStyle||{fontSize:12,bold:false,italic:false};
         ctx.fillStyle=color;ctx.font=(ls.italic?"italic ":"")+(ls.bold?"700":"600")+" "+ls.fontSize+"px -apple-system,BlinkMacSystemFont,system-ui,sans-serif";
-        let nm=v.name;
-        while(ctx.measureText(nm).width>LW-110&&nm.length>3)nm=nm.slice(0,-1);
-        if(nm!==v.name)nm+="…";
-        ctx.fillText(nm,50,rowY+RH/2+4);
+        const nameX=50+v._depth*12;
+        ctx.fillText(fitLabel(v.name,LW-nameX-60),nameX,rowY+RH/2+4);
 
         // Status-Badge
         const bmap={Geplant:[C.surface2,C.textMid,"Geplant"],"In Arbeit":[C.warnBg,C.warn,"In Arbeit"],Abgeschlossen:[C.successBg,C.success,"Abgeschlossen"]};
@@ -2619,7 +2805,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
             ctx.globalAlpha=1;
             ctx.font='700 '+(bl.fontSize-1)+'px ui-monospace,SFMono-Regular,Menlo,monospace';
             const labelX=Math.max(LW,bX2);
-            ctx.fillText(fitLabel((v.nr?v.nr+' ':'')+v.name+' · '+itemIst+'%',canvasW-labelX-4),labelX,py+22);
+            ctx.fillText(fitLabel(v.name,canvasW-labelX-4),labelX,py+22);
             return;
           }
 
@@ -2642,7 +2828,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
           // 4. Schrift — zweimal zeichnen: dunkel über alles, dann weiß im gefüllten Bereich (mit Clip)
           // Wie im Editor: ein Name pro Vorgang, Fortschritt separat pro Teilbalken.
           if(itemIdx!==0)return;
-          const fullLabel=(v.nr?v.nr+' ':'')+v.name+" · "+v.ist+"%";
+          const fullLabel=v.name;
           const labelX=Math.max(LW,bX2)+10;
           ctx.font=(bl.italic?"italic ":"")+(bl.bold?"700":"400")+" "+bl.fontSize+"px ui-monospace,SFMono-Regular,Menlo,monospace";
           const nextLeft=Math.min(canvasW,...items.slice(1).map(s=>LW+ganttBarGeometry(filtWeeks,pdfCellW,pdfDPW,s).left).filter(x=>x>bX2));
@@ -2733,13 +2919,15 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       // Umlaufender Rahmen (gleiche Farbe/Stärke wie die Wochenabgrenzung – druckbar)
       ctx.strokeStyle="#9aa4b8";ctx.lineWidth=0.8;
       ctx.strokeRect(0.4,0.4,canvasW-0.8,canvasH-0.8);
+      }
 
       // ── PDF erzeugen + direkt herunterladen ──
       const pName=projName||"Bauzeitenplan";
       const pFile=pName+" - "+dateStamp()+".pdf";
       // jsPDF bei Bedarf laden (nur beim ersten PDF-Export)
       await ensureJsPdfLoaded()
-        .then(J=>buildPrintPdfUnderLimit(J,cv,{orientation:orient,format:paperSize.toLowerCase()}))
+        .then(J=>buildPrintPdfUnderLimit(J,rasterize,{orientation:orient,format:paperSize.toLowerCase(),trim,
+          vector:{width:canvasW,height:canvasH,paint}}))
         .then(async result=>{
           await result.doc.save(pFile,{returnPromise:true});
           setCreating(false);
@@ -2764,6 +2952,8 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
         exportError&&e('div',{role:'alert',style:{gridColumn:'1 / -1',color:'#b42318',fontSize:12}},exportError),
         e(FG,{label:"Zeitraum Von"},e("input",{style:iStyle,type:"date",value:from,onChange:ev=>setFrom(ev.target.value)})),
         e(FG,{label:"Zeitraum Bis"},e("input",{style:iStyle,type:"date",value:to,onChange:ev=>setTo(ev.target.value)})),
+        e("button",{type:"button",disabled:!planSpan,onClick:()=>setFrom(planSpan.start),style:{...iStyle,cursor:"pointer"}},"Bauanfang übernehmen"),
+        e("button",{type:"button",disabled:planSpan==null,onClick:()=>setTo(planSpan.end),style:{...iStyle,cursor:"pointer"}},"Bauende übernehmen"),
         e(FG,{label:"Format"},
           e("select",{style:iStyle,value:paperSize,onChange:ev=>setPaperSize(ev.target.value)},
             e("option",{value:"A4"},"A4"),
@@ -2779,7 +2969,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
             e("option",{value:"portrait"},"Hochformat")
           )
         ),
-        null
+        e("label",{style:{gridColumn:"1 / -1",display:"flex",alignItems:"center",gap:7,fontSize:12,color:C.text}},e("input",{type:"checkbox",checked:trim,onChange:ev=>setTrim(ev.target.checked)}),"Weiße Außenränder automatisch zuschneiden")
       ),
       e("div",{style:{display:"flex",justifyContent:"flex-end",gap:7,padding:"10px 16px",borderTop:"1px solid "+C.border}},
         e("button",{onClick:onClose,style:{padding:"6px 13px",borderRadius:3,border:"1px solid "+C.border2,background:"transparent",color:C.text,fontSize:12,cursor:"pointer",fontFamily:"inherit"}},"Abbrechen"),
@@ -10157,6 +10347,19 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   const[labelW,setLabelW]=useState(()=>loadPref("labelW",window.innerWidth<=640?200:LABEL_W));useEffect(()=>{savePref("labelW",labelW);},[labelW]);
   const labelWRef=useRef(labelW);
   const hRef=useRef(null),lRef=useRef(null),scrolled=useRef(false),titleRef=useRef(null);
+  const [timeViewport,setTimeViewport]=useState({left:0,right:0});
+  function readTimeViewport(el){
+    const left=el.scrollLeft,right=left+el.clientWidth;
+    setTimeViewport(prev=>prev.left===left&&prev.right===right?prev:{left,right});
+  }
+  useLayoutEffect(()=>{
+    const el=hRef.current;
+    if(!el)return;
+    const observer=new ResizeObserver(()=>readTimeViewport(el));
+    observer.observe(el);
+    readTimeViewport(el);
+    return()=>observer.disconnect();
+  },[]);
   const projectLastLeftRef=useRef(-1),projectAnchorSaveRef=useRef(0);
   const projectScrollMasterRef=useRef(null),projectScrollReleaseRef=useRef(0);
   const pinchZoom=useRef(null),pinchScrollRef=useRef(null),cellWRef=useRef(cellW);
@@ -10261,7 +10464,12 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   const[rowDragOver,setRowDragOver]=useState(null); // {id,pos:'top'|'bottom'} – eine Linie an der Einfügestelle
   const[dragGhost,setDragGhost]=useState(null);     // {id,dy} – gezogene Zeile/Balken folgt optisch dem Cursor
   const rowDragOverRef=useRef(null);
-  useEffect(()=>{rowDragOverRef.current=rowDragOver;},[rowDragOver]);
+  function updateRowDrop(over){
+    const prev=rowDragOverRef.current;
+    if(prev?.id===over?.id&&prev?.pos===over?.pos)return;
+    rowDragOverRef.current=over;
+    setRowDragOver(over);
+  }
   // Zielzeile aus Cursor-Y (lRef scroll-synchron mit hRef → gleiche vertikale Lage)
   function rowTargetFromY(clientY){
     const lb=lRef.current||hRef.current;if(!lb)return null;
@@ -10276,11 +10484,11 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   // Drag starten (von Label oder Balken). fromBar→sofort aktiv; touch→Long-Press 500ms; Maus→4px-Schwelle.
   function beginRowReorder(id,cx,cy,opts){
     opts=opts||{};
-    const d={id,sx:cx,sy:cy,active:!!opts.fromBar,touch:!!opts.touch,fromBar:!!opts.fromBar,lpTimer:null};
+    const d={id,sx:cx,sy:cy,scrollStart:hRef.current?.scrollTop||0,active:!!opts.fromBar,touch:!!opts.touch,lpTimer:null};
     rowDrag.current=d;
-    if(opts.fromBar){didDrag.current=true;let o=rowTargetFromY(cy);if(o&&o.id===id)o=null;setRowDragOver(o);setDragGhost({id,dy:0});}
+    if(opts.fromBar){didDrag.current=true;let o=rowTargetFromY(cy);if(o&&o.id===id)o=null;updateRowDrop(o);setDragGhost({id,dy:0});}
     else if(opts.touch){
-      d.lpTimer=setTimeout(()=>{if(rowDrag.current===d){d.active=true;didDrag.current=true;let o=rowTargetFromY(d.sy);if(o&&o.id===d.id)o=null;setRowDragOver(o);setDragGhost({id:d.id,dy:0});if(navigator.vibrate)navigator.vibrate(30);}},500);
+      d.lpTimer=setTimeout(()=>{if(rowDrag.current===d){d.active=true;didDrag.current=true;let o=rowTargetFromY(d.sy);if(o&&o.id===d.id)o=null;updateRowDrop(o);setDragGhost({id:d.id,dy:0});if(navigator.vibrate)navigator.vibrate(30);}},500);
     }
   }
   function onReorderDown(id,ev){
@@ -10316,10 +10524,35 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
       arr.splice(Math.max(0,Math.min(arr.length,insertAt)),0,updatedItem);
       const _order=buildVisibleRows(arr,new Set());
       const _nrById=new Map(_order.map((r,i)=>[r.id,String(i+1).padStart(2,"0")]));
-      return arr.map(v=>({...v,nr:_nrById.get(v.id)||v.nr}));
+      const byId=new Map(arr.map(v=>[v.id,v]));
+      const ordered=_order.map(v=>({...byId.get(v.id),nr:_nrById.get(v.id)||v.nr}));
+      return ordered.concat(arr.filter(v=>!_nrById.has(v.id)));
     });
   }
   useEffect(()=>{
+    let scrollFrame=null,lastY=null;
+    function stopScroll(){if(scrollFrame!=null)cancelAnimationFrame(scrollFrame);scrollFrame=null;}
+    function trackRow(d,cy){
+      const dy=cy-d.sy+(hRef.current?.scrollTop||0)-d.scrollStart;
+      setDragGhost({id:d.id,dy});
+      const over=rowTargetFromY(cy);
+      updateRowDrop(over?.id===d.id?null:over);
+    }
+    function autoScroll(){
+      scrollFrame=null;
+      const d=rowDrag.current,el=hRef.current;
+      if(!d||!d.active||!el||lastY==null)return;
+      const rect=el.getBoundingClientRect(),edge=55;
+      const upperEdge=lRef.current?.getBoundingClientRect().top??rect.top;
+      const speed=lastY<upperEdge+edge?-Math.min(16,(upperEdge+edge-lastY)/3):lastY>rect.bottom-edge?Math.min(16,(lastY-(rect.bottom-edge))/3):0;
+      if(!speed)return;
+      const before=el.scrollTop;el.scrollTop+=speed;
+      if(el.scrollTop!==before){
+        if(lRef.current)lRef.current.scrollTop=el.scrollTop;
+        trackRow(d,lastY);
+        scrollFrame=requestAnimationFrame(autoScroll);
+      }
+    }
     function onMove(ev){
       const d=rowDrag.current;if(!d)return;
       const p=ev.touches?ev.touches[0]:ev;
@@ -10333,30 +10566,32 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
         d.active=true;didDrag.current=true;
       }
       if(ev.cancelable&&ev.touches)ev.preventDefault();
-      setDragGhost({id:d.id,dy:cy-d.sy});
-      let over=rowTargetFromY(cy);
-      if(over&&over.id===d.id)over=null;   // keine Linie auf der gezogenen Zeile selbst
-      const cur=rowDragOverRef.current;
-      if((cur&&cur.id)!==(over&&over.id)||(cur&&cur.pos)!==(over&&over.pos))setRowDragOver(over);
+      lastY=cy;if(scrollFrame==null)scrollFrame=requestAnimationFrame(autoScroll);
+      trackRow(d,cy);
     }
-    function onUp(){
+    function onUp(ev){
+      stopScroll();lastY=null;
       const d=rowDrag.current;if(!d)return;
       if(d.lpTimer)clearTimeout(d.lpTimer);
       rowDrag.current=null;
       const over=rowDragOverRef.current;
-      setRowDragOver(null);
+      updateRowDrop(null);
       setDragGhost(null);
-      if(d.active&&over){applyRowReorder(d.id,over);didDrag.current=true;setTimeout(()=>{didDrag.current=false;},60);}
+      if(d.active&&over&&ev.type!=="touchcancel")applyRowReorder(d.id,over);
+      if(d.active){didDrag.current=true;setTimeout(()=>{didDrag.current=false;},60);}
     }
     window.addEventListener("mousemove",onMove);
     window.addEventListener("mouseup",onUp);
     window.addEventListener("touchmove",onMove,{passive:false});
     window.addEventListener("touchend",onUp);
+    window.addEventListener("touchcancel",onUp);
     return()=>{
+      stopScroll();
       window.removeEventListener("mousemove",onMove);
       window.removeEventListener("mouseup",onUp);
       window.removeEventListener("touchmove",onMove);
       window.removeEventListener("touchend",onUp);
+      window.removeEventListener("touchcancel",onUp);
     };
   },[]);
 
@@ -10476,6 +10711,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   }
   function onRightScroll(ev){
     const el=ev.currentTarget;
+    if(el.scrollLeft!==timeViewport.left)readTimeViewport(el);
     if(projectScrollMasterRef.current==="left")projectScrollPulse("left",false);
     else{
       projectScrollPulse("right",false);
@@ -10495,6 +10731,21 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   }
   useEffect(()=>()=>{clearTimeout(projectAnchorSaveRef.current);clearTimeout(projectScrollReleaseRef.current);},[]);
   function showToast(msg,type=""){setToast({msg,type});setTimeout(()=>setToast(null),3200);}
+  function exportProjectXml(){
+    setShowExportMenu(false);
+    try{
+      const name=projName||projectName||'Bauzeitenplan';
+      const xml=buildProjectXml(name,vorgaenge);
+      const url=URL.createObjectURL(new Blob([xml],{type:'application/xml;charset=utf-8'}));
+      const link=document.createElement('a');
+      link.href=url;
+      link.download=dateiTeil(name,'Bauzeitenplan',100)+'.xml';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(()=>URL.revokeObjectURL(url),1500);
+    }catch(err){showToast(err.message);}
+  }
   function toggleAG(ag){setActiveAG(p=>{const n=new Set(p);n.has(ag)?n.delete(ag):n.add(ag);return n;});}
   function scrollToToday(){const el=hRef.current;if(!el||todayIdx<0)return;el.scrollLeft=Math.max(0,todayIdx*cellW-el.clientWidth/2);}
   function addLinkDependency(fromId,fromNr,targetId){
@@ -10633,20 +10884,16 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
     }
     const sd={phase:"pending",id:v.id,segIdx:(segIdx==null?null:segIdx),startX:cx,startY:cy,lastX:cx,lastY:cy,startIst:v.ist,currentIst:v.ist,vSnap:v,isTouch,barLeft,barWidth,istRangeStart,istRangeEnd,moveTimer:null,progressTimer:null,moved:false};
     swipeDrag.current=sd;
-    if(isTouch){
-      // iPhone: 0,5 s ruhig halten; danach gleichzeitig Termin und Reihenfolge verschiebbar.
+    if(isTouch&&canEditPlan){
+      // Nach dem Halten entscheidet die erste Bewegung zwischen Termin und Reihenfolge.
       moveTimer=setTimeout(()=>{
         if(swipeDrag.current!==sd||sd.phase!=="pending")return;
-        sd.phase="move";
-        startBarDragRef.current({touches:[{clientX:sd.startX}],stopPropagation:()=>{},preventDefault:()=>{}},"move",sd.vSnap,sd.segIdx);
-        if(isMobile)beginRowReorder(sd.id,sd.startX,sd.startY,{fromBar:true,touch:true});
+        sd.phase="held";
         if(navigator.vibrate)navigator.vibrate(20);
       },isMobile?500:1000);
       // iPhone: 1 s ruhig halten; statt Verschieben den Fortschritt aktivieren.
       progressTimer=setTimeout(()=>{
-        if(swipeDrag.current!==sd||sd.phase!=="move"||sd.moved)return;
-        barDrag.current=null;setDragPreview(null);
-        if(isMobile&&rowDrag.current&&rowDrag.current.id===sd.id){rowDrag.current=null;setRowDragOver(null);setDragGhost(null);}
+        if(swipeDrag.current!==sd||sd.phase!=="held")return;
         sd.phase="swipe";sd.currentIst=sd.startIst;
         setSwipePreview({id:sd.id,ist:sd.startIst,x:sd.lastX,y:sd.lastY});
         if(navigator.vibrate)navigator.vibrate([20,50,20]);
@@ -10657,7 +10904,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
         if(swipeDrag.current!==sd||sd.phase!=="pending")return;
         sd.phase="swipe";sd.currentIst=sd.startIst;
         setSwipePreview({id:sd.id,ist:sd.startIst,x:sd.lastX,y:sd.lastY});
-      },430);
+      },isTouch?(isMobile?1000:2000):430);
     }
     sd.moveTimer=moveTimer;sd.progressTimer=progressTimer;
   }
@@ -10676,7 +10923,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
           clearTimeout(sd.moveTimer);clearTimeout(sd.progressTimer);
           // Auf Touch-Geräten ist eine frühe Bewegung ein normaler Scroll-Wisch.
           // Erst ein Long-Press aktiviert die Balken-Haptik.
-          if(isTouch){swipeDrag.current=null;setSwipePreview(null);return;}
+          if(isTouch||!canEditPlan){swipeDrag.current=null;setSwipePreview(null);return;}
           const vSnap=sd.vSnap,curX=cx,curY=cy,segIdx=sd.segIdx,isT=sd.isTouch;
           swipeDrag.current=null;
           if(dy>dx){
@@ -10688,9 +10935,15 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
         }
         return;
       }
-      if(sd.phase==="move"){
+      if(sd.phase==="held"){
         if(ev.cancelable)ev.preventDefault();
-        if(Math.abs(cx-sd.startX)>4||Math.abs(cy-sd.startY)>4){sd.moved=true;clearTimeout(sd.progressTimer);}
+        const dx=Math.abs(cx-sd.startX),dy=Math.abs(cy-sd.startY);
+        if(Math.max(dx,dy)>4){
+          clearTimeout(sd.progressTimer);
+          swipeDrag.current=null;
+          if(dy>dx)beginRowReorder(sd.id,sd.startX,sd.startY,{fromBar:true,touch:true});
+          else startBarDragRef.current({touches:[{clientX:sd.startX}],stopPropagation:()=>{},preventDefault:()=>{}},"move",sd.vSnap,sd.segIdx);
+        }
         return;
       }
       if(sd.phase==="swipe"){
@@ -10708,7 +10961,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
       if(ev&&(isTouch!==sd.isTouch))return;
       clearTimeout(sd.moveTimer);clearTimeout(sd.progressTimer);
       swipeDrag.current=null;
-      if(sd.phase==="swipe"){
+      if(sd.phase==="swipe"&&ev.type!=="touchcancel"){
         const newIst=sd.currentIst;
         const newStatus=computeStatus(newIst);
         setVorgaenge(prev=>prev.map(x=>x.id===sd.id?{...x,ist:newIst,status:newStatus}:x));
@@ -10776,7 +11029,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
             ? e("img",{src:effLogo,alt:"Logo",style:{maxHeight:34,maxWidth:"100%",objectFit:"contain",pointerEvents:"none"}})
             : e("span",{style:{fontSize:11,color:C.textDim,fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",letterSpacing:".04em",whiteSpace:"nowrap",overflow:"hidden",textOverflow:"ellipsis"}},"📷 LOGO HIER ABLEGEN")
         ),
-        !accessMode&&e("button",{
+        (!accessMode||accessRole==='inspector')&&e("button",{
           onClick:()=>{ if(moduleActive){ if(modulePdfActive&&onModulePdf)onModulePdf(); } else setShowPdfModal(true); },
           disabled:moduleActive&&!modulePdfActive,
           title:moduleActive?(modulePdfActive?"Geöffnetes Dokument als PDF exportieren":"Zuerst ein exportierbares Dokument öffnen"):"Bauzeitenplan als PDF exportieren",
@@ -10784,9 +11037,10 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
           style:{width:36,height:32,padding:0,borderRadius:4,border:"1px solid "+C.border2,background:C.surface,color:C.textMid,cursor:moduleActive&&!modulePdfActive?"default":"pointer",opacity:moduleActive&&!modulePdfActive?.45:1,fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}
         },e(PdfIcon,{size:18})),
         !accessMode&&e("div",{ref:exportMenuRef,style:{position:"relative",outline:"none"}},
-          e("button",{onMouseDown:ev=>{ev.preventDefault();setShowExportMenu(m=>!m);},title:"Projekteinstellungen","aria-label":"Projekteinstellungen",
+          e("button",{onClick:()=>setShowExportMenu(m=>!m),title:"Projekteinstellungen und Export","aria-label":"Projekteinstellungen",
             style:{width:32,height:32,padding:0,borderRadius:4,border:"1px solid "+(showExportMenu?C.accent:C.border2),background:showExportMenu?C.accentBg:C.surface,color:showExportMenu?C.accent:C.textMid,fontSize:19,cursor:"pointer",fontFamily:"inherit",display:"flex",alignItems:"center",justifyContent:"center"}},"⚙"),
           showExportMenu&&e("div",{style:{position:"absolute",top:"calc(100% + 6px)",right:0,background:C.surface,border:"1px solid "+C.border2,borderRadius:6,boxShadow:"0 6px 24px rgba(0,0,0,.18)",zIndex:200,minWidth:270,overflow:"hidden"}},
+            !moduleActive&&e("button",{onClick:exportProjectXml,style:menuItemStyle},"Projektdatei exportieren (.xml)"),
             onMeta&&e("button",{onMouseDown:ev=>{ev.preventDefault();setShowExportMenu(false);onMeta();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"📝"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"Meta")),
             onAccess&&e("button",{onMouseDown:ev=>{ev.preventDefault();setShowExportMenu(false);onAccess();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🔐"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"Zugänge")),
             onKiSettings&&e("button",{onClick:()=>{setShowExportMenu(false);onKiSettings();},style:{...menuItemStyle,borderBottom:"1px solid "+C.border}},e("span",{style:{width:28,flexShrink:0,fontSize:20,display:"inline-flex",alignItems:"center",justifyContent:"center"}},"🤖"),e("span",{style:{fontSize:12,fontWeight:600,color:C.text}},"KI-Einstellungen")),
@@ -11093,6 +11347,14 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
               // Heute (für Soll-Schatten)
               const todayD0=new Date(); todayD0.setUTCHours(0,0,0,0);
               const segCount = renderItems.length;
+              const bars=renderItems.map(item=>ganttBarGeometry(weeks,cellW,daysPerWeek,item));
+              const nearest={left:-1,right:-1};
+              if(timeViewport.right>timeViewport.left){
+                bars.forEach((bar,i)=>{
+                  if(bar.right<=timeViewport.left && (nearest.left<0||bar.right>bars[nearest.left].right))nearest.left=i;
+                  if(bar.left>=timeViewport.right && (nearest.right<0||bar.left<bars[nearest.right].left))nearest.right=i;
+                });
+              }
 
               // Drag-Tooltip nur wenn aktiv
               const isDraggingThis = dragPreview&&dragPreview.id===v.id;
@@ -11110,9 +11372,22 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                   :e("div",{key:i,style:{width:cellW,height:"100%",flexShrink:0,borderRight:"1px solid "+C.border2,display:"flex",background:ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now)}},
                       (showWeekends?[0,1,2,3,4,5,6]:[0,1,2,3,4]).map(d=>e("div",{key:d,style:{width:dayW,height:"100%",borderRight:d<(daysPerWeek-1)?"1px solid rgba(0,0,0,.05)":"none"}})))),
                 // ── BALKEN: pro Render-Item einen ──
+                ...["left","right"].map(side=>{
+                  const i=nearest[side];
+                  if(i<0)return null;
+                  const item=renderItems[i],left=side==="left";
+                  const height=item.isParent?8:ROW_H-16,width=12;
+                  const pct=item.isParent?swipeIst:getSegmentIstPct(v,item.segIdx,swipeIst);
+                  return e("svg",{key:side,"data-bz-role":"gantt-edge","data-side":side,"data-task-id":v.id,
+                    viewBox:"0 0 "+width+" "+height,width,height,role:"img","aria-label":v.name+(left?" liegt links":" liegt rechts"),
+                    style:{position:"absolute",left:left?timeViewport.left+2:timeViewport.right-width-2,
+                      top:item.isParent?(ROW_H-20)/2+4:8,zIndex:7,pointerEvents:"none"}},
+                    e("polygon",{points:left?`11,1 1,${height/2} 11,${height-1}`:`1,1 11,${height/2} 1,${height-1}`,
+                      fill:color,fillOpacity:item.isParent?.85:.10+.85*pct/100,stroke:color,strokeOpacity:.5,strokeLinejoin:"round"}));
+                }),
                 ...renderItems.map((item, idx)=>{
                   const startD=parseISO(item.start);
-                  const geometry=ganttBarGeometry(weeks,cellW,daysPerWeek,item);
+                  const geometry=bars[idx];
                   const barLeftPx=geometry.left,sollPx=geometry.width;
                   // Sehr schmale Balken (z.B. 1 Tag): Greifzone vergrößern.
                   // Resize-Griffe verschwinden, der ganze Balken (plus seitlicher Puffer) wird zur Verschiebe-Zone.
@@ -11156,7 +11431,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                       e("div",{style:{position:"absolute",right:0,top:PH-1,width:6,height:5,background:color,opacity:0.85}}),
                       // Label überm Eltern-Balken
                       showLabel&&e("span",{style:{position:"absolute",left:0,top:PH+4,fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",fontSize:barLabelStyle.fontSize-1,fontWeight:700,color,whiteSpace:"nowrap",pointerEvents:"none"}},
-                        (v.nr?v.nr+" ":"")+v.name+" · "+swipeIst+"%")
+                        v.name)
                     );
                   }
                   // Normaler Balken (Segment oder Einzelbalken)
@@ -11177,6 +11452,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                     showShadow&&e("div",{style:{position:"absolute",top:0,left:istVisualPx,bottom:0,width:shadowGapPx,background:"repeating-linear-gradient(45deg,rgba(0,0,0,.22),rgba(0,0,0,.22) 4px,transparent 4px,transparent 8px)",pointerEvents:"none"}}),
                     // Ist-Füllung
                     itemIst>0&&e("div",{style:{position:"absolute",top:0,left:0,bottom:0,width:Math.max(istPx,3),background:color,opacity:.85,borderRadius:3}}),
+                    e("div",{style:{position:"absolute",inset:0,border:"1px solid "+color+"80",borderRadius:3,pointerEvents:"none"}}),
                     // Resize-Griff LINKS (Bauanfang). Bei kurzen Balken ragt er nach links über die Kante.
                     canEditPlan&&!linkMode&&e("div",{
                       onMouseDown:ev=>startBarDrag(ev,"left",v,item.segIdx),
@@ -11184,19 +11460,17 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                       style:{position:"absolute",left:-EDGE,top:0,bottom:0,width:EDGE+hwIn,cursor:"ew-resize",zIndex:4,background:"rgba(255,255,255,.15)",borderRadius:"3px 0 0 3px",touchAction:"pan-x pan-y",display:"flex",alignItems:"center",justifyContent:"center"}
                     },e("div",{style:{width:2,height:12,background:"rgba(255,255,255,.6)",borderRadius:1}})),
                     // Verschiebe-Zone: zwischen den beiden Griffen
-                    canEditPlan&&!linkMode&&e("div",{
+                    !linkMode&&e("div",{"data-bz-role":"gantt-bar-handle",
                       onMouseDown:ev=>startSwipeOrDrag(ev,v,item.segIdx),
                       onTouchStart:ev=>startSwipeOrDrag(ev,v,item.segIdx),
-                      style:{position:"absolute",left:hwIn,right:hwIn,top:0,bottom:0,cursor:"grab",zIndex:3,touchAction:"pan-x pan-y"}
+                      style:{position:"absolute",left:canEditPlan?hwIn:0,right:canEditPlan?hwIn:0,top:0,bottom:0,cursor:canEditPlan?"grab":"pointer",zIndex:3,touchAction:"pan-x pan-y"}
                     }),
                     // Resize-Griff RECHTS (Bauende). Bei kurzen Balken ragt er nach rechts über die Kante.
                     canEditPlan&&!linkMode&&e("div",{
                       onMouseDown:ev=>startBarDrag(ev,"right",v,item.segIdx),
                       onTouchStart:ev=>startBarDragTouchHold(ev,"right",v,item.segIdx),
                       style:{position:"absolute",right:-EDGE,top:0,bottom:0,width:EDGE+hwIn,cursor:"ew-resize",zIndex:4,background:"rgba(255,255,255,.15)",borderRadius:"0 3px 3px 0",touchAction:"pan-x pan-y",display:"flex",alignItems:"center",justifyContent:"center"}
-                    },e("div",{style:{width:2,height:12,background:"rgba(255,255,255,.6)",borderRadius:1}})),
-                    // Segment-Index Badge (nur bei mehreren Segmenten)
-                    segCount>1&&e("div",{style:{position:"absolute",top:1,right:HANDLE_W+2,fontSize:8,fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",color:"#fff",opacity:.7,pointerEvents:"none"}}, (item.segIdx+1)+"/"+segCount)
+                    },e("div",{style:{width:2,height:12,background:"rgba(255,255,255,.6)",borderRadius:1}}))
                   );
                 }).filter(Boolean),
                 // Eine einzige Namensspur: horizontal mitgeführt, vertikal fest in ihrer Zeile
@@ -11205,7 +11479,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                   const it=renderItems[0];
                   const geometry=ganttBarGeometry(weeks,cellW,daysPerWeek,it);
                   const lpx=geometry.left,sollPx0=geometry.width;
-                  const labelText=(v.nr?v.nr+" ":"")+v.name+" · "+swipeIst+"%"+(v.kommentar?" ✎":"");
+                  const labelText=v.name;
                   const labelFont=(barLabelStyle.italic?"italic ":"")+(barLabelStyle.bold?"700 ":"400 ")+barLabelStyle.fontSize+"px ui-monospace,SFMono-Regular,Menlo,monospace";
                   // Namensspur und Textbox verwenden exakt dieselbe Mindestbreite.
                   // Sonst bleibt bei kurzen Balken ein wenige Pixel breiter Sticky-Spielraum,
@@ -11312,7 +11586,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
       onSave:u=>{setVorgaenge(p=>p.map(x=>x.id===u.id?u:x));setEditId(null);showToast('Fortschritt gespeichert','success');},
       onClose:()=>setEditId(null)}),
     editV&&accessRole!=='inspector'&&e(EditModal,{v:editV,agColors,alleVorgaenge:vorgaenge,hidePortfolio:accessMode,
-      onSave:u=>{try{cascadeShiftLag(vorgaenge,vorgaenge.map(x=>x.id===u.id?u:x),u.id);}catch(err){showToast(err.message,'');return;}setVorgaenge(p=>cascadeShiftLag(p,p.map(x=>x.id===u.id?u:x),u.id));setEditId(null);showToast('"'+u.name+'" gespeichert',"success");},
+      onSave:u=>{try{cascadeShiftLag(vorgaenge,vorgaenge.map(x=>x.id===u.id?u:x),u.id);}catch(err){showToast(err.message,'');return;}setVorgaenge(p=>{const byId=new Map(p.map(x=>[x.id,x]));const ordered=buildVisibleRows(p,new Set()).map(x=>byId.get(x.id));const seen=new Set(ordered.map(x=>x.id));const all=ordered.concat(p.filter(x=>!seen.has(x.id)));return cascadeShiftLag(p,all.map(x=>x.id===u.id?u:x),u.id);});setEditId(null);showToast('"'+u.name+'" gespeichert',"success");},
       onDelete:id=>{setVorgaenge(p=>p.filter(x=>x.id!==id));setEditId(null);showToast("Vorgang gelöscht");},
       onClose:()=>setEditId(null)}),
     showColorModal&&e(AgColorModal,{agColors,vorgaenge,
@@ -11346,7 +11620,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
     showPdfModal&&e(PdfModal,{vorgaenge,weeks,agColors,projName,showToast,cellW,showWeekends,showToday,barLabelStyle,labelStyle,labelW,logoData:effLogo,titleStyle,onClose:()=>setShowPdfModal(false)}),
 
     toast&&e("div",{style:{position:"fixed",bottom:18,right:18,padding:"10px 16px",background:C.surface,border:"1px solid "+C.border,borderLeft:"3px solid "+(toast.type==="success"?C.success:C.accent),borderRadius:4,fontSize:12,boxShadow:"0 4px 16px rgba(0,0,0,.12)",zIndex:300,color:C.text}},toast.msg),
-    swipePreview&&e("div",{style:{position:"fixed",left:swipePreview.x,top:Math.max(swipePreview.y-58,10),
+    swipePreview&&e("div",{"data-bz-role":"gantt-progress-preview",style:{position:"fixed",left:swipePreview.x,top:Math.max(swipePreview.y-58,10),
       transform:"translateX(-50%)",
       background:swipePreview.ist===100?C.success:swipePreview.ist===0?"#888":C.accent,
       color:"#fff",padding:"7px 16px",borderRadius:24,
