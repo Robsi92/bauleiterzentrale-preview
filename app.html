@@ -555,7 +555,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.53';
+const APP_VERSION = '5.54';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -582,18 +582,23 @@ const INITIAL_PORTFOLIO_QR = "";
 const INITIAL_SHARE = null;
 // Firmenvorlage: null verwendet die eingebaute Standard-Vorlage.
 const INITIAL_VORLAGE = null;
-// Nutzt die eingebettete qrcode-generator-Lib. Liefert einen Data-URL (GIF) oder "" bei leerem/fehlerhaftem Input.
-function qrDataUrl(text, px){
-  if(!text) return '';
+function makeQrCode(text){
+  if(!text||typeof qrcode==='undefined')return null;
   try{
-    if(typeof qrcode === 'undefined') return '';
-    var qr = qrcode(0, 'M');           // 0 = Typ automatisch, 'M' = mittlere Fehlerkorrektur
+    const qr = qrcode(0, 'M');
     qr.addData(String(text));
     qr.make();
-    var n = qr.getModuleCount();
-    var cell = Math.max(2, Math.round((px||220) / (n + 8)));   // +8 = 4 Module Ruhezone je Seite
-    return qr.createDataURL(cell, cell * 4);
-  }catch(e){ return ''; }
+    return qr;
+  }catch(e){ return null; }
+}
+function qrDataUrl(text, px){
+  const qr=makeQrCode(text);
+  if(!qr)return '';
+  const cell=Math.max(2,Math.round((px||220)/(qr.getModuleCount()+8)));
+  return qr.createDataURL(cell,cell*4);
+}
+function ganttTaskLabelOffset(width,duration){
+  return Math.round(duration*7)<=1||width<24?width+5:12;
 }
 // Eingebettete Projekte und Bauleiter; die Online-Datei startet ohne Bestandsdaten.
 const INITIAL_PROJECTS = [];
@@ -1433,11 +1438,14 @@ function pdfCanvasBlob(canvas, mime, quality) {
     mime, quality
   ));
 }
-async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
+function pdfPageSpace(J,opts){
   const probe = new J({ orientation: opts.orientation, unit: 'mm', format: opts.format, compress: true, putOnlyUsedFonts: true });
   const pw = probe.internal.pageSize.getWidth(), ph = probe.internal.pageSize.getHeight();
   const M = opts.trim ? Math.max(3, Math.min(8, Math.min(pw, ph) * .015)) : 8;
-  const availW = pw - 2 * M, availH = ph - 2 * M;
+  return {pw,ph,M,availW:pw-2*M,availH:ph-2*M};
+}
+async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
+  const {pw,ph,M,availW,availH}=pdfPageSpace(J,opts);
   const ar = opts.vector ? opts.vector.height / opts.vector.width : sourceCanvas.height / sourceCanvas.width;
   let mmW = availW, mmH = availW * ar;
   if (mmH > availH) { mmH = availH; mmW = availH / ar; }
@@ -2461,7 +2469,7 @@ const menuItemStyle={
 };
 
 // ─── PDF EXPORT MODAL ─────────────────────────────────────────────────────────
-function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,showWeekends=true,showToday=true,barLabelStyle,labelStyle,labelW:pdfLabelW=340,logoData,titleStyle}){
+function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,showWeekends=true,showToday=true,barLabelStyle,labelStyle,labelW:pdfLabelW=340,logoData,titleStyle,projectId,accessRole}){
   // Logo vorab laden (für Canvas-Zeichnung)
   const[logoImg,setLogoImg]=useState(null);
   useEffect(()=>{
@@ -2481,6 +2489,14 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
   const[trim,setTrim]=useState(false);
   const[creating,setCreating]=useState(false);
   const[exportError,setExportError]=useState('');
+  const[includeAccessQr,setIncludeAccessQr]=useState(false);
+  const[accessQrInfo,setAccessQrInfo]=useState(null);
+  useEffect(()=>{
+    let active=true;
+    loadInspectorPdfAccess(projectId,accessRole).then(info=>{if(active)setAccessQrInfo(info);})
+      .catch(()=>{if(active)setAccessQrInfo({hint:'Der Bauüberwacher-Link konnte nicht geprüft werden.'});});
+    return()=>{active=false;};
+  },[projectId,accessRole]);
 
   const iStyle={background:C.surface2,border:"1px solid "+C.border,borderRadius:3,color:C.text,
     padding:"6px 9px",fontSize:13,fontFamily:"inherit",width:"100%",outline:"none",boxSizing:"border-box"};
@@ -2497,6 +2513,15 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
 
     setTimeout(async ()=>{
       try {
+      let accessQr;
+      if(includeAccessQr){
+        const info=await loadInspectorPdfAccess(projectId,accessRole);
+        setAccessQrInfo(info);
+        if(!info.link){setIncludeAccessQr(false);throw new Error(info.hint);}
+        const matrix=makeQrCode(info.link);
+        if(!matrix)throw new Error('Der QR-Code konnte nicht erstellt werden.');
+        accessQr={matrix,date:info.date};
+      }
       const fromD=parseISO(from),toD=parseISO(to);
       const firstWeek=parseISO(snapMonday(from)),lastWeek=parseISO(snapMonday(to));
       const filtWeeks=weeks.filter(w=>w.monday>=firstWeek&&w.monday<=lastWeek);
@@ -2504,6 +2529,8 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const filtRows=buildVisibleRows(vorgaenge,new Set()).filter(v=>{
         return ganttRenderItems(v,vorgaenge).some(s=>calcEnd(s.start,s.dauer)>=fromD&&parseISO(s.start)<=toD);
       });
+      const J=await ensureJsPdfLoaded();
+      const pdfOptions={orientation:orient,format:paperSize.toLowerCase(),trim};
 
       // Ansichtsmodus vom Haupt-Gantt übernehmen
       const isDayView=cellW>=100;
@@ -2512,15 +2539,23 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       // Gleiche Konstanten wie die echte Gantt-Ansicht
       // TITLE_H = 60 (eine Zeile mit Logo NEBEN Titel und Platz für QR oben rechts)
       const LW=pdfLabelW,RH=44,HDR_MH=22,HDR_KH=32,HDR_H=54,STATS_H=28;
-      const TITLE_H=60;
-      const TOTAL_HDR=TITLE_H+STATS_H+HDR_H;
 
       const pdfCellW=cellW;
       const pdfDPW=isDayView&&!showWeekends?5:7;
       const dayW=pdfCellW/pdfDPW;
       const todayBand=ganttTodayBand(filtWeeks,pdfCellW,pdfDPW,exportNow);
       const todayIdx=showToday?todayWeekIdx(filtWeeks,exportNow):-1;
-      const canvasW=LW+filtWeeks.length*pdfCellW;
+      const bodyH=STATS_H+HDR_H+filtRows.length*RH;
+      let canvasW=LW+filtWeeks.length*pdfCellW,TITLE_H=60,qrScale=0;
+      if(accessQr){
+        const {availW,availH}=pdfPageSpace(J,pdfOptions);
+        // Die QR-Fläche bleibt auch bei langen oder hohen Plänen gut scanbar.
+        const scale=Math.min(availW/canvasW,(availH-30)/bodyH);
+        canvasW=Math.max(canvasW,56/scale);
+        TITLE_H=Math.max(TITLE_H,30/scale);
+        qrScale=Math.min(availW/canvasW,availH/(bodyH+TITLE_H));
+      }
+      const TOTAL_HDR=TITLE_H+STATS_H+HDR_H;
       const canvasH=TOTAL_HDR+filtRows.length*RH;
 
       function rasterize(){
@@ -2550,10 +2585,27 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
 
       // ── Titelzeile (Logo + Projektname in EINER Reihe, QR oben rechts) ──
       ctx.fillStyle=C.surface; ctx.fillRect(0,0,canvasW,TITLE_H);
+      const qrSize=accessQr?TITLE_H-8/qrScale:0;
+      const qrColumn=accessQr?Math.max(qrSize+8/qrScale,30/qrScale):0;
+      const textRight=canvasW-qrColumn;
+      if(accessQr){
+        const {matrix,date}=accessQr;
+        const modules=matrix.getModuleCount(),cell=qrSize/(modules+8);
+        const center=canvasW-qrColumn/2,top=2/qrScale;
+        ctx.fillStyle='#fff';ctx.fillRect(center-qrSize/2,top,qrSize,qrSize);
+        ctx.fillStyle='#000';
+        for(let row=0;row<modules;row++)for(let col=0;col<modules;col++){
+          if(matrix.isDark(row,col))ctx.fillRect(center-qrSize/2+(col+4)*cell,top+(row+4)*cell,cell,cell);
+        }
+        const caption='Aktiv seit '+date;
+        ctx.fillStyle=C.textDim;
+        ctx.font=(7*25.4/72/qrScale)+'px sans-serif';
+        ctx.fillText(caption,center-ctx.measureText(caption).width/2,top+qrSize+3/qrScale);
+      }
       // Logo links, vertikal zentriert (max 36px hoch)
       let titleStartX=14;
       if(logoImg){
-        const maxLH=36, maxLW=200;
+        const maxLH=36, maxLW=accessQr?Math.min(200,textRight*.35):200;
         const ratio=logoImg.width/logoImg.height;
         let lw,lh;
         if(maxLH*ratio<=maxLW){lh=maxLH;lw=maxLH*ratio;}
@@ -2569,10 +2621,11 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const ts=titleStyle||{fontSize:14,color:C.accent,bold:true,italic:false};
       ctx.fillStyle=ts.color||C.accent;
       ctx.font=(ts.italic?"italic ":"")+(ts.bold?"700":"400")+" "+ts.fontSize+"px ui-monospace,SFMono-Regular,Menlo,monospace";
-      ctx.fillText(fitLabel(projName||"BAUZEITENPLAN",canvasW-titleStartX-10),titleStartX,28);
+      ctx.fillText(fitLabel(projName||"BAUZEITENPLAN",textRight-titleStartX-10),titleStartX,TITLE_H/2-2);
       // Datums-Info (klein, darunter)
       ctx.fillStyle=C.textDim; ctx.font="9px -apple-system,BlinkMacSystemFont,system-ui,sans-serif";
-      ctx.fillText("Zeitraum: "+fmtFull(fromD)+" – "+fmtFull(toD)+"   ·   Erstellt: "+fmtFull(new Date())+"   ·   KW "+getISOWeek(new Date())+"   ·   App v"+APP_VERSION,titleStartX,48);
+      const dateText="Zeitraum: "+fmtFull(fromD)+" – "+fmtFull(toD)+"   ·   Erstellt: "+fmtFull(exportNow)+"   ·   KW "+getISOWeek(exportNow)+"   ·   App v"+APP_VERSION;
+      ctx.fillText(accessQr?fitLabel(dateText,textRight-titleStartX-10):dateText,titleStartX,TITLE_H/2+18);
 
       // ── Stats-Zeile ──
       const pdfSt={
@@ -2833,7 +2886,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
           // Wie im Editor: ein Name pro Vorgang, Fortschritt separat pro Teilbalken.
           if(itemIdx!==0)return;
           const fullLabel=v.name;
-          const labelX=Math.max(LW,bX2)+10;
+          const labelX=Math.max(LW,bX2+ganttTaskLabelOffset(bW2,item.dauer));
           ctx.font=(bl.italic?"italic ":"")+(bl.bold?"700":"400")+" "+bl.fontSize+"px ui-monospace,SFMono-Regular,Menlo,monospace";
           const nextLeft=Math.min(canvasW,...items.slice(1).map(s=>LW+ganttBarGeometry(filtWeeks,pdfCellW,pdfDPW,s).left).filter(x=>x>bX2));
           const labelText=fitLabel(fullLabel,nextLeft-labelX-4);
@@ -2929,9 +2982,7 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const pName=projName||"Bauzeitenplan";
       const pFile=pName+" - "+dateStamp()+".pdf";
       // jsPDF bei Bedarf laden (nur beim ersten PDF-Export)
-      await ensureJsPdfLoaded()
-        .then(J=>buildPrintPdfUnderLimit(J,rasterize,{orientation:orient,format:paperSize.toLowerCase(),trim,
-          vector:{width:canvasW,height:canvasH,paint}}))
+      await buildPrintPdfUnderLimit(J,rasterize,{...pdfOptions,vector:{width:canvasW,height:canvasH,paint}})
         .then(async result=>{
           await result.doc.save(pFile,{returnPromise:true});
           setCreating(false);
@@ -2973,7 +3024,11 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
             e("option",{value:"portrait"},"Hochformat")
           )
         ),
-        e("label",{style:{gridColumn:"1 / -1",display:"flex",alignItems:"center",gap:7,fontSize:12,color:C.text}},e("input",{type:"checkbox",checked:trim,onChange:ev=>setTrim(ev.target.checked)}),"Weiße Außenränder automatisch zuschneiden")
+        e("label",{style:{gridColumn:"1 / -1",display:"flex",alignItems:"center",gap:7,fontSize:12,color:C.text}},e("input",{type:"checkbox",checked:trim,onChange:ev=>setTrim(ev.target.checked)}),"Weiße Außenränder automatisch zuschneiden"),
+        e("div",{style:{gridColumn:"1 / -1",fontSize:12}},
+          e("label",{style:{display:"flex",alignItems:"center",gap:7,color:accessQrInfo?.link?C.text:C.textDim}},
+            e("input",{type:"checkbox",checked:includeAccessQr&&!!accessQrInfo?.link,disabled:!accessQrInfo?.link||creating,onChange:ev=>setIncludeAccessQr(ev.target.checked)}),"QR-Code anzeigen"),
+          !accessQrInfo?.link&&e("div",{style:{marginLeft:23,color:C.textDim}},accessQrInfo?.hint||"Bauüberwacher-Link wird geprüft …"))
       ),
       e("div",{style:{display:"flex",justifyContent:"flex-end",gap:7,padding:"10px 16px",borderTop:"1px solid "+C.border}},
         e("button",{onClick:onClose,style:{padding:"6px 13px",borderRadius:3,border:"1px solid "+C.border2,background:"transparent",color:C.text,fontSize:12,cursor:"pointer",fontFamily:"inherit"}},"Abbrechen"),
@@ -9772,28 +9827,56 @@ function KiPanel({ projekt, patch, chat, setChat, toast, onZuDokumente, onCreate
   );
 }
 
+function projectAccessLink(token){
+  return location.origin+location.pathname+'?zugang='+encodeURIComponent(token);
+}
+function listProjectAccess(projectId){
+  return bzApiJson('access-list&projectId='+encodeURIComponent(String(projectId)));
+}
+function activeProjectAccess(data,role){
+  return (data.accesses||[]).findLast(access=>access.role===role&&access.active);
+}
+async function loadInspectorPdfAccess(projectId,accessRole){
+  let token,createdAt,active;
+  if(accessRole==='inspector'&&BZ_ACCESS_TOKEN){
+    const access=await bzApiJson('access-state');
+    if(access.role==='inspector'){token=BZ_ACCESS_TOKEN;createdAt=access.accessCreatedAt;}
+  }else if(!accessRole&&projectId!=null&&bzServerMode()){
+    active=activeProjectAccess(await listProjectAccess(projectId),'inspector');
+    token=active?.token;
+    createdAt=active?.createdAt;
+  }
+  if(!token)return {hint:active?'Der ältere Bauüberwacher-Link bleibt gültig. Für einen QR-Code bitte einen neuen Link erzeugen.':'Kein aktiver Bauüberwacher-Link vorhanden.'};
+  const date=new Date(createdAt);
+  if(!Number.isFinite(date.getTime()))return {hint:'Das Aktivierungsdatum des Bauüberwacher-Links fehlt.'};
+  return {link:projectAccessLink(token),date:new Intl.DateTimeFormat('de-DE',{timeZone:'Europe/Berlin',day:'2-digit',month:'2-digit',year:'numeric'}).format(date)};
+}
+
 function AccessModal({projekt,onClose,toast}){
   const{useState:uS,useEffect:uE}=React;
-  const[data,setData]=uS({accesses:[],logs:[]}),[busy,setBusy]=uS(true),[links,setLinks]=uS({});
-  function laden(){setBusy(true);bzApiJson('access-list&projectId='+encodeURIComponent(String(projekt.id))).then(setData).catch(err=>toast(err.message,'')).finally(()=>setBusy(false));}
+  const[data,setData]=uS({accesses:[],logs:[]}),[busy,setBusy]=uS(true),[loaded,setLoaded]=uS(false);
+  function laden(){setBusy(true);listProjectAccess(projekt.id).then(result=>{setData(result);setLoaded(true);}).catch(err=>{setLoaded(false);toast(err.message,'');}).finally(()=>setBusy(false));}
   uE(laden,[]);
   async function erzeugen(role){
     try{setBusy(true);const r=await bzApiJson('access-create',{method:'POST',headers:{'Content-Type':'application/json','X-BZ-Request':'1'},body:JSON.stringify({projectId:projekt.id,role})});
-      const link=location.origin+location.pathname+'?zugang='+encodeURIComponent(r.token);setLinks(prev=>({...prev,[role]:link}));toast('Zugang erstellt','success');laden();
+      setData(prev=>({...prev,accesses:[...prev.accesses.filter(a=>a.role!==role||!a.active),{...r.access,token:r.token}]}));
+      toast('Zugang erstellt','success');laden();
     }catch(err){setBusy(false);toast(err.message,'');}
   }
-  async function sperren(id){try{setBusy(true);await bzApiJson('access-revoke',{method:'POST',headers:{'Content-Type':'application/json','X-BZ-Request':'1'},body:JSON.stringify({id})});setLinks({});toast('Zugang gesperrt','success');laden();}catch(err){setBusy(false);toast(err.message,'');}}
+  async function sperren(id){try{setBusy(true);await bzApiJson('access-revoke',{method:'POST',headers:{'Content-Type':'application/json','X-BZ-Request':'1'},body:JSON.stringify({id})});setData(prev=>({...prev,accesses:prev.accesses.filter(a=>a.id!==id)}));toast('Zugang gesperrt','success');laden();}catch(err){setBusy(false);toast(err.message,'');}}
+  async function kopieren(link){try{await navigator.clipboard.writeText(link);toast('Link kopiert','success');}catch(err){toast('Link konnte nicht automatisch kopiert werden. Bitte aus dem Feld kopieren.','');}}
   function datum(v){if(!v)return '–';try{return new Date(v).toLocaleString('de-DE',{dateStyle:'short',timeStyle:'short'});}catch(e2){return v;}}
   const rollen=[['site','Baustelle','Terminplan vollständig bearbeiten sowie Aufgaben erstellen und abhaken.'],['inspector','Bauüberwacher','Fortschritt, Kommentare und Fotos ergänzen; Terminplan bleibt geschützt.']];
   return e('div',{onClick:onClose,style:{position:'fixed',inset:0,zIndex:2200,background:'rgba(26,31,46,.48)',display:'grid',placeItems:'center',padding:16}},
     e('div',{onClick:ev=>ev.stopPropagation(),style:{width:'min(720px,100%)',maxHeight:'90vh',overflow:'auto',background:C.surface,borderRadius:10,border:'1px solid '+C.border2,boxShadow:'0 18px 55px rgba(0,0,0,.28)'}},
       e('div',{style:{position:'sticky',top:0,zIndex:2,display:'flex',justifyContent:'space-between',alignItems:'center',padding:'13px 16px',background:C.surface2,borderBottom:'1px solid '+C.border}},e('div',null,e('div',{style:{fontSize:16,fontWeight:750}},'🔐 Projektzugänge'),e('div',{style:{fontSize:11,color:C.textDim,marginTop:2}},projekt.name)),e('button',{onClick:onClose,style:{background:'none',border:0,fontSize:23,cursor:'pointer',color:C.textMid}},'×')),
       e('div',{style:{padding:16,display:'grid',gap:12}},
-        ...rollen.map(([role,label,beschreibung])=>{const active=(data.accesses||[]).filter(a=>a.role===role&&a.active).slice(-1)[0],link=links[role];return e('div',{key:role,style:{...M_CARD,margin:0,border:'1px solid '+(active?C.success:C.border)}},
+        ...rollen.map(([role,label,beschreibung])=>{const active=activeProjectAccess(data,role),link=active?.token&&projectAccessLink(active.token);return e('div',{key:role,role:'group','aria-label':label,style:{...M_CARD,margin:0,border:'1px solid '+(active?C.success:C.border)}},
           e('div',{style:{display:'flex',justifyContent:'space-between',gap:10,alignItems:'flex-start'}},e('div',null,e('div',{style:{fontSize:14,fontWeight:750}},label),e('div',{style:{fontSize:11.5,color:C.textMid,lineHeight:1.45,marginTop:3}},beschreibung),active&&e('div',{style:{fontSize:10.5,color:C.textDim,marginTop:5}},'Aktiv seit '+datum(active.createdAt)+' · zuletzt genutzt '+datum(active.lastUsedAt))),
             e('span',{style:{fontSize:10,fontWeight:700,color:active?C.success:C.textDim,whiteSpace:'nowrap'}},active?'● AKTIV':'○ GESPERRT')),
-          link&&e('div',{style:{marginTop:12,padding:10,borderRadius:6,background:C.accentBg,border:'1px solid '+C.border}},e('div',{style:{fontSize:10,fontWeight:700,color:C.accent,marginBottom:5}},'DIESER LINK WIRD NUR JETZT ANGEZEIGT'),e('div',{style:{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}},e('input',{readOnly:true,value:link,onFocus:ev=>ev.target.select(),style:{...M_INPUT,flex:1,minWidth:220}}),e('button',{onClick:()=>navigator.clipboard.writeText(link).then(()=>toast('Link kopiert','success')),style:mBtn(true)},'Kopieren'),e('img',{src:qrDataUrl(link,160),alt:'QR-Code',style:{width:72,height:72,imageRendering:'pixelated',background:'#fff',padding:3}}))),
-          e('div',{style:{display:'flex',justifyContent:'flex-end',gap:7,marginTop:11}},active&&e('button',{onClick:()=>sperren(active.id),disabled:busy,style:mBtn(false)},'Zugang sperren'),e('button',{onClick:()=>erzeugen(role),disabled:busy,style:mBtn(true)},active?'Neuen Link erzeugen':'Zugang erzeugen')));
+          link&&loaded&&!busy&&e('div',{style:{marginTop:12,padding:10,borderRadius:6,background:C.accentBg,border:'1px solid '+C.border}},e('div',{style:{fontSize:10,fontWeight:700,color:C.accent,marginBottom:5}},'AKTIVER FREIGABELINK'),e('div',{style:{display:'flex',gap:8,alignItems:'center',flexWrap:'wrap'}},e('input',{readOnly:true,value:link,'aria-label':'Aktiver Freigabelink',onFocus:ev=>ev.target.select(),style:{...M_INPUT,flex:1,minWidth:0}}),e('button',{onClick:()=>kopieren(link),style:mBtn(true)},'Kopieren'),e('img',{src:qrDataUrl(link,160),alt:'QR-Code',style:{width:72,height:72,imageRendering:'pixelated',background:'#fff',padding:3}}))),
+          active&&!active.token&&e('div',{style:{fontSize:11,color:C.textMid,marginTop:8}},'Der ältere Link bleibt gültig. Um ihn über diese Ansicht zu teilen, bitte einen neuen Link erzeugen.'),
+          e('div',{style:{display:'flex',justifyContent:'flex-end',gap:7,marginTop:11}},active&&e('button',{onClick:()=>sperren(active.id),disabled:busy||!loaded,style:mBtn(false)},'Zugang sperren'),e('button',{onClick:()=>erzeugen(role),disabled:busy||!loaded,style:mBtn(true)},active?'Neuen Link erzeugen':'Zugang erzeugen')));
         }),
         e('div',{style:{...M_CARD,margin:0}},e('div',{style:{fontSize:13,fontWeight:750,marginBottom:8}},'Änderungsverlauf'),!(data.logs||[]).length&&e('div',{style:{fontSize:11.5,color:C.textDim}},busy?'Wird geladen …':'Noch keine Einträge.'),(data.logs||[]).map(log=>e('div',{key:log.id,style:{display:'grid',gridTemplateColumns:'120px 105px 1fr',gap:8,padding:'6px 0',borderBottom:'1px solid '+C.surface2,fontSize:11.5}},e('span',{style:{color:C.textDim}},datum(log.createdAt)),e('span',{style:{fontWeight:700,color:C.textMid}},log.actor),e('span',null,log.text))))
       )
@@ -11503,11 +11586,12 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                   // Namensspur und Textbox verwenden exakt dieselbe Mindestbreite.
                   // Sonst bleibt bei kurzen Balken ein wenige Pixel breiter Sticky-Spielraum,
                   // durch den der Vorgangsname beim seitlichen Scrollen sichtbar ruckt.
-                  const labelBoxW=Math.ceil(uiTextWidth(labelText,labelFont))+HANDLE_W+4;
+                  const labelOffset=ganttTaskLabelOffset(sollPx0,it.dauer);
+                  const labelBoxW=Math.ceil(uiTextWidth(labelText,labelFont))+labelOffset;
                   const nameTrackW=Math.max(sollPx0,labelBoxW);
                   const labelIst=segCount>1?getSegmentIstPct(v,it.segIdx,swipeIst):swipeIst;
                   const labelFillPx=labelIst>0?Math.min(sollPx0,Math.max(Math.round(sollPx0*labelIst/100),3)):0;
-                  const textBoxStyle={position:stickyTaskNames?"sticky":"relative",left:0,width:labelBoxW,height:"100%",padding:"0 0 0 "+(HANDLE_W+4)+"px",boxSizing:"border-box",display:"flex",alignItems:"center",whiteSpace:"nowrap",backfaceVisibility:"hidden",WebkitBackfaceVisibility:"hidden"};
+                  const textBoxStyle={position:stickyTaskNames?"sticky":"relative",left:0,width:labelBoxW,height:"100%",padding:"0 0 0 "+labelOffset+"px",boxSizing:"border-box",display:"flex",alignItems:"center",whiteSpace:"nowrap",backfaceVisibility:"hidden",WebkitBackfaceVisibility:"hidden"};
                   const textStyle={fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",fontSize:barLabelStyle.fontSize,fontWeight:barLabelStyle.bold?700:400,fontStyle:barLabelStyle.italic?"italic":"normal",whiteSpace:"nowrap",pointerEvents:"none"};
                   return e(React.Fragment,{key:"lbl"},
                     e("div",{"data-bz-role":"project-task-name-track","data-task-id":v.id,style:{position:"absolute",left:lpx,width:nameTrackW,top:0,bottom:0,pointerEvents:"none",zIndex:2,clipPath:"inset(0)",...(ghostDy!=null?{transform:"translateY("+ghostDy+"px)",zIndex:30}:{})}},
@@ -11636,7 +11720,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
         showToast(msg,"success");
       },
       onClose:()=>setShowColorModal(false)}),
-    showPdfModal&&e(PdfModal,{vorgaenge,weeks,agColors,projName,showToast,cellW,showWeekends,showToday,barLabelStyle,labelStyle,labelW,logoData:effLogo,titleStyle,onClose:()=>setShowPdfModal(false)}),
+    showPdfModal&&e(PdfModal,{vorgaenge,weeks,agColors,projName,showToast,cellW,showWeekends,showToday,barLabelStyle,labelStyle,labelW,logoData:effLogo,titleStyle,projectId:shareProjekt?.id,accessRole,onClose:()=>setShowPdfModal(false)}),
 
     toast&&e("div",{style:{position:"fixed",bottom:18,right:18,padding:"10px 16px",background:C.surface,border:"1px solid "+C.border,borderLeft:"3px solid "+(toast.type==="success"?C.success:C.accent),borderRadius:4,fontSize:12,boxShadow:"0 4px 16px rgba(0,0,0,.12)",zIndex:300,color:C.text}},toast.msg),
     swipePreview&&e("div",{"data-bz-role":"gantt-progress-preview",style:{position:"fixed",left:swipePreview.x,top:Math.max(swipePreview.y-58,10),

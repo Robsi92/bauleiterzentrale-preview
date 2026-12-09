@@ -28,6 +28,16 @@ function demoPlanResponse(body){
 export async function handleMock(request,session){
   const url=new URL(request.url),action=url.searchParams.get('action')||'state',method=request.method;
   const write=method==='POST';
+  if(url.pathname.endsWith('/access.php')){
+    if(!['access-state','access-revision','access-project'].includes(action))return error('ENDPOINT_NOT_FOUND','API-Endpunkt wurde nicht gefunden.',404);
+    const access=session.links.find(link=>link.token===request.headers.get('X-BZ-Access'));
+    if(!access)return error('ACCESS_INVALID','Dieser Projektzugang ist ungültig oder wurde gesperrt.',403);
+    const project=session.state.projects.find(p=>String(p.id)===access.projectId);
+    if(!project)return error('PROJECT_NOT_FOUND','Testprojekt fehlt',404);
+    if(action==='access-state')return json({ok:true,revision:session.revision,role:access.role,accessCreatedAt:access.createdAt,project});
+    if(action==='access-revision')return json({ok:true,revision:session.revision});
+    return error('PREVIEW_UNSUPPORTED','Geteilte Projekte sind in dieser Vorschau schreibgeschützt.',501);
+  }
   if(write&&request.headers.get('X-BZ-Request')!=='1')return error('REQUEST_HEADER_REQUIRED','Ungültige Test-Schreibanfrage',403);
   if(action==='state'){
     if(!write)return json({ok:true,exists:true,state:session.state,revision:session.revision});
@@ -68,6 +78,21 @@ export async function handleMock(request,session){
     doc.pending=false;
     return new Response(method==='HEAD'?null:doc.bytes,{headers:{'Content-Type':doc.document.mime,'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
   }
-  if(action==='access-list')return json({ok:true,links:[],items:[],mock:true});
+  if(action==='access-list')return json({ok:true,accesses:session.links.filter(link=>link.projectId===url.searchParams.get('projectId')),logs:[]});
+  if(action==='access-create'&&write){
+    const body=await request.json(),projectId=String(body.projectId),role=body.role;
+    if(!['site','inspector'].includes(role))return error('INVALID_ROLE','Unbekannte Zugangsrolle.',422);
+    if(!session.state.projects.some(project=>String(project.id)===projectId))return error('PROJECT_NOT_FOUND','Testprojekt fehlt',404);
+    session.links=session.links.filter(link=>link.projectId!==projectId||link.role!==role);
+    const access={id:crypto.randomUUID(),projectId,role,active:true,createdAt:new Date().toISOString()};
+    const token='demo-'+crypto.randomUUID();
+    session.links.push({...access,token});
+    return json({ok:true,access,token},201);
+  }
+  if(action==='access-revoke'&&write){
+    const {id}=await request.json();
+    session.links=session.links.filter(link=>link.id!==id);
+    return json({ok:true});
+  }
   return error('PREVIEW_UNSUPPORTED','Diese Funktion benötigt einen gesonderten Backendtest und ist in der statischen Preview nicht verfügbar.',501);
 }
