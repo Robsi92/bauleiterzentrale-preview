@@ -555,7 +555,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.54';
+const APP_VERSION = '5.55';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -1438,14 +1438,11 @@ function pdfCanvasBlob(canvas, mime, quality) {
     mime, quality
   ));
 }
-function pdfPageSpace(J,opts){
+async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
   const probe = new J({ orientation: opts.orientation, unit: 'mm', format: opts.format, compress: true, putOnlyUsedFonts: true });
   const pw = probe.internal.pageSize.getWidth(), ph = probe.internal.pageSize.getHeight();
   const M = opts.trim ? Math.max(3, Math.min(8, Math.min(pw, ph) * .015)) : 8;
-  return {pw,ph,M,availW:pw-2*M,availH:ph-2*M};
-}
-async function buildPrintPdfUnderLimit(J, sourceCanvas, opts) {
-  const {pw,ph,M,availW,availH}=pdfPageSpace(J,opts);
+  const availW=pw-2*M,availH=ph-2*M;
   const ar = opts.vector ? opts.vector.height / opts.vector.width : sourceCanvas.height / sourceCanvas.width;
   let mmW = availW, mmH = availW * ar;
   if (mmH > availH) { mmH = availH; mmW = availH / ar; }
@@ -2545,16 +2542,8 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
       const dayW=pdfCellW/pdfDPW;
       const todayBand=ganttTodayBand(filtWeeks,pdfCellW,pdfDPW,exportNow);
       const todayIdx=showToday?todayWeekIdx(filtWeeks,exportNow):-1;
-      const bodyH=STATS_H+HDR_H+filtRows.length*RH;
-      let canvasW=LW+filtWeeks.length*pdfCellW,TITLE_H=60,qrScale=0;
-      if(accessQr){
-        const {availW,availH}=pdfPageSpace(J,pdfOptions);
-        // Die QR-Fläche bleibt auch bei langen oder hohen Plänen gut scanbar.
-        const scale=Math.min(availW/canvasW,(availH-30)/bodyH);
-        canvasW=Math.max(canvasW,56/scale);
-        TITLE_H=Math.max(TITLE_H,30/scale);
-        qrScale=Math.min(availW/canvasW,availH/(bodyH+TITLE_H));
-      }
+      const TITLE_H=60;
+      const canvasW=LW+filtWeeks.length*pdfCellW;
       const TOTAL_HDR=TITLE_H+STATS_H+HDR_H;
       const canvasH=TOTAL_HDR+filtRows.length*RH;
 
@@ -2585,22 +2574,24 @@ function PdfModal({vorgaenge,weeks,agColors,projName,onClose,showToast,cellW,sho
 
       // ── Titelzeile (Logo + Projektname in EINER Reihe, QR oben rechts) ──
       ctx.fillStyle=C.surface; ctx.fillRect(0,0,canvasW,TITLE_H);
-      const qrSize=accessQr?TITLE_H-8/qrScale:0;
-      const qrColumn=accessQr?Math.max(qrSize+8/qrScale,30/qrScale):0;
-      const textRight=canvasW-qrColumn;
+      let textRight=canvasW;
       if(accessQr){
         const {matrix,date}=accessQr;
+        const caption='Aktiv seit '+date;
+        const top=2,captionHeight=11,qrSize=TITLE_H-top-captionHeight;
+        ctx.font='8px sans-serif';
+        const captionWidth=ctx.measureText(caption).width;
+        const qrColumn=Math.max(qrSize,captionWidth)+12;
+        textRight=canvasW-qrColumn;
         const modules=matrix.getModuleCount(),cell=qrSize/(modules+8);
-        const center=canvasW-qrColumn/2,top=2/qrScale;
+        const center=canvasW-qrColumn/2;
         ctx.fillStyle='#fff';ctx.fillRect(center-qrSize/2,top,qrSize,qrSize);
         ctx.fillStyle='#000';
         for(let row=0;row<modules;row++)for(let col=0;col<modules;col++){
           if(matrix.isDark(row,col))ctx.fillRect(center-qrSize/2+(col+4)*cell,top+(row+4)*cell,cell,cell);
         }
-        const caption='Aktiv seit '+date;
         ctx.fillStyle=C.textDim;
-        ctx.font=(7*25.4/72/qrScale)+'px sans-serif';
-        ctx.fillText(caption,center-ctx.measureText(caption).width/2,top+qrSize+3/qrScale);
+        ctx.fillText(caption,center-captionWidth/2,top+qrSize+8);
       }
       // Logo links, vertikal zentriert (max 36px hoch)
       let titleStartX=14;
