@@ -55,8 +55,7 @@ button:disabled{cursor:not-allowed!important}
   .arbeitsbereich-spalte{border-right:0 !important;border-bottom:1px solid #dde1ea !important;min-height:360px !important}
 }
 </style>
-<script src="vendor/jspdf.umd.min.js" integrity="sha512-qZvrmS2ekKPF2mSznTQsxqPgnpkI4DNTlrdUmTzrDgektczlKNRRhy5X5AAOnx5S09ydFYWWNSfcEqDTTHgtNA==" crossorigin="anonymous"></script>
-<script src="vendor/qrcode.min.js"></script></head>
+<script src="vendor/qrcode.min.js" integrity="sha512-ZDSPMa/JM1D+7kdg2x3BsruQ6T/JpJo3jWDWkCZsP+5yVyp1KfESqLI+7RqB5k24F7p2cV7i2YHh/890y6P6Sw==" crossorigin="anonymous"></script></head>
 <body>
 <div id="root"></div>
 <script>
@@ -555,7 +554,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.55';
+const APP_VERSION = '5.56';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -1616,6 +1615,12 @@ function buildProjectXml(name, vorgaenge){
   const startTime='08:00:00',finishTime='16:00:00',minutesPerDay=480;
   const startDate=date=>date+'T'+startTime;
   const finishDate=date=>date+'T'+finishTime;
+  const durationText=minutes=>'PT'+Math.floor(minutes/60)+'H'+(minutes%60)+'M0S';
+  function taskTiming(start,finish,duration,manual){
+    return field('Start',start)+field('Finish',finish)+field('Duration',duration)
+      +field('ManualStart',start)+field('ManualFinish',finish)+field('ManualDuration',duration)
+      +field('DurationFormat',manual?53:7);
+  }
   let projectStart=null,projectEnd=null;
   const outline=[];
   const links={EA:1,AA:3,EE:0};
@@ -1631,36 +1636,47 @@ function buildProjectXml(name, vorgaenge){
     projectStart=projectStart==null||start<projectStart?start:projectStart;
     projectEnd=projectEnd==null||finish>projectEnd?finish:projectEnd;
     const days=Math.round((parseISO(last)-parseISO(first))/86400000)+1;
-    const duration='PT'+(milestone?0:days*8)+'H0M0S';
+    const minutes=milestone?0:days*minutesPerDay;
+    const duration=durationText(minutes);
     const percent=Math.max(0,Math.min(100,Math.round((group?group.ist:v.ist)||0)));
+    const actual=Math.round(minutes*percent/100);
     const predecessors=normVorgList(v.vorgaenger).flatMap(dep=>{
       const uid=uids.get(String(dep.id));
       if(uid==null||uid===i+1)return [];
       return '<PredecessorLink>'+field('PredecessorUID',uid)+field('Type',links[dep.typ]??1)
-        +field('LinkLag',dep.lag*14400)+field('LagFormat',8)+'</PredecessorLink>';
+        +field('CrossProject',0)+field('LinkLag',Math.round(dep.lag*24*60*10))+field('LagFormat',8)+'</PredecessorLink>';
     }).join('');
     const segments=getSegments(v);
     const segmentNotes=!group&&segments.length>1?segments.map(s=>s.start+' bis '+toISO(calcEnd(s.start,s.dauer))).join('\n'):'';
     const notes=[v.kommentar,segmentNotes&&'Teilabschnitte:\n'+segmentNotes].filter(Boolean).join('\n\n');
     return '<Task>'+field('UID',i+1)+field('ID',i+1)+field('Name',v.name)
-      +field('Active',1)+field('Manual',1)+field('OutlineNumber',outline.join('.'))+field('OutlineLevel',level)
-      +field('Start',start)+field('Finish',finish)+field('Duration',duration)+field('DurationFormat',7)
+      +field('Active',1)+field('Manual',1)+field('Type',0)+field('IsNull',0)
+      +field('WBS',outline.join('.'))+field('OutlineNumber',outline.join('.'))+field('OutlineLevel',level)
+      +taskTiming(start,finish,duration,true)
       +field('Milestone',milestone?1:0)+field('Summary',group?1:0)+field('PercentComplete',percent)
-      +(notes?field('Notes',notes):'')+predecessors
-      +field('ManualStart',start)+field('ManualFinish',finish)+field('ManualDuration',duration)+'</Task>';
+      +field('ActualDuration',durationText(actual))+field('RemainingDuration',durationText(minutes-actual))
+      +field('ConstraintType',0)+field('CalendarUID',-1)
+      +(notes?field('Notes',notes):'')+predecessors+'</Task>';
   });
   const days=Array.from({length:7},(_,i)=>'<WeekDay>'+field('DayType',i+1)+field('DayWorking',1)
     +'<WorkingTimes><WorkingTime>'+field('FromTime',startTime)+field('ToTime',finishTime)
     +'</WorkingTime></WorkingTimes></WeekDay>').join('');
   const title=name||'Bauzeitenplan';
+  const projectMinutes=Math.round((parseISO(projectEnd.slice(0,10))-parseISO(projectStart.slice(0,10)))/86400000)*minutesPerDay
+    +(projectEnd.endsWith(finishTime)?minutesPerDay:0);
+  const projectTask='<Task>'+field('UID',0)+field('ID',0)+field('Active',1)+field('Manual',0)+field('Type',1)+field('IsNull',0)
+    +field('WBS',0)+field('OutlineNumber',0)+field('OutlineLevel',0)
+    +taskTiming(projectStart,projectEnd,durationText(projectMinutes),false)
+    +field('Milestone',0)+field('Summary',1)+field('CalendarUID',-1)+'</Task>';
   return '<?xml version="1.0" encoding="UTF-8"?>\n<Project xmlns="http://schemas.microsoft.com/project">'
     +field('SaveVersion',14)+field('Name',dateiTeil(title,'Bauzeitenplan',100)+'.xml')+field('Title',title)
     +field('ScheduleFromStart',1)+field('StartDate',projectStart)+field('FinishDate',projectEnd)
     +field('CalendarUID',1)+field('DefaultStartTime',startTime)+field('DefaultFinishTime',finishTime)
     +field('MinutesPerDay',minutesPerDay)+field('MinutesPerWeek',7*minutesPerDay)+field('DaysPerMonth',30)
+    +field('DefaultTaskType',0)+field('DurationFormat',7)+field('WorkFormat',2)
     +'<Calendars><Calendar><UID>1</UID><Name>Kalendertage</Name><IsBaseCalendar>1</IsBaseCalendar>'
     +'<BaseCalendarUID>-1</BaseCalendarUID><WeekDays>'+days+'</WeekDays></Calendar></Calendars>'
-    +'<Tasks>'+tasks.join('\n')+'</Tasks></Project>';
+    +'<Tasks>'+projectTask+'\n'+tasks.join('\n')+'</Tasks><Resources/><Assignments/></Project>';
 }
 
 function PdfModalPortfolio({ projekte, weeks, cellW, showWeekends, showToday=true, auslMode, colorNames, logoData, qrUrl, bauleiter, fileBase, detailsDefault, teamMode, teamRows, onClose, showToast }) {
@@ -5886,6 +5902,7 @@ function setVorlageText(t){
 
 // ── Schreibenstypen mit VOB/B-Bezug (Textbausteine = Entwürfe, keine Rechtsberatung) ──
 const SCHREIBEN_TYPEN = {
+  frei: { label: 'Freies Schreiben', icon: '✉️', farbe: '#2563eb', betreff: '' },
   behinderung: { label: 'Behinderungsanzeige', icon: '⚠️', farbe: '#dc6b19',
     betreff: 'Behinderungsanzeige gemäß § 6 VOB/B',
     vob: 'Gemäß § 6 Abs. 1 VOB/B zeigen wir hiermit an, dass wir uns in der ordnungsgemäßen Ausführung unserer Leistung behindert sehen.',
@@ -5931,7 +5948,7 @@ const SCHREIBEN_BRIEFTITEL = {
   inverzug: 'Inverzugsetzung und Nachfristsetzung gemäß § 5 Abs. 4 VOB/B',
   abnahme: 'Abnahmeverlangen nach § 12 VOB/B'
 };
-const SCHREIBEN_VORLAGEN_REIHENFOLGE = ['mehrkosten', 'mehrmenge', 'bedenken', 'inverzug', 'behinderung', 'abnahme'];
+const SCHREIBEN_VORLAGEN_REIHENFOLGE = ['frei', 'mehrkosten', 'mehrmenge', 'bedenken', 'inverzug', 'behinderung', 'abnahme'];
 const SCHREIBEN_DATEITYP = {
   behinderung: 'Behinderungsanzeige', mehrkosten: 'Mehrkostenanzeige', mehrmenge: 'Mehrmengenanzeige', bedenken: 'Bedenkenanmeldung', inverzug: 'Inverzugsetzung', abnahme: 'Abnahmeverlangen'
 };
@@ -6024,7 +6041,7 @@ function schreibenEmailText(s, projekt){
   const T = SCHREIBEN_TYPEN[typ] || {};
   const bv = plainProjectTitle((projekt || {}).projName, (projekt || {}).name) || 'dem oben genannten Bauvorhaben';
   const thema = String((s || {}).thema || '').trim();
-  const betreff = thema ? (T.label || 'Schreiben') + ': ' + thema : (T.label || 'Schreiben');
+  const betreff = typ === 'frei' ? (s.betreff || T.label) : (thema ? (T.label || 'Schreiben') + ': ' + thema : (T.label || 'Schreiben'));
   const einleitung = {
     behinderung: 'anbei übersenden wir Ihnen unsere Behinderungsanzeige zum Bauvorhaben „' + bv + '“ mit der Bitte um Kenntnisnahme und kurzfristige Abstimmung.',
     mehrkosten: 'anbei übersenden wir Ihnen unsere Mehrkostenanzeige zum Bauvorhaben „' + bv + '“ mit der Bitte um Prüfung und Abstimmung des weiteren Vorgehens.',
@@ -6102,6 +6119,7 @@ function fillVorlage(map){
 
 // ── Neues Schreiben aus Typ (+ optional Notiz) erzeugen ──
 function schreibenVorlagenText(typ, projekt, sachverhalt){
+  if (typ === 'frei') return { betreff: '', inhalt: '' };
   const T = SCHREIBEN_TYPEN[typ] || SCHREIBEN_TYPEN.behinderung;
   const betreff = T.betreff + (projekt.name ? ' – ' + projekt.name : '');
   return { betreff: betreff, inhalt: fillVorlage({
@@ -6130,7 +6148,7 @@ function neuesSchreiben(typ, projekt, notiz, vorschlag){
   const sicher = (vorschlag || {}).empfaengerSicher === true && kandidaten.length === 1;
   const empfaenger = sicher ? kandidaten[0] : { firma: projekt.auftraggeber || '', strasse: '', plzOrt: '', ansprechpartner: '' };
   return {
-    id: Date.now(), typ: typ, status: 'Entwurf', ordnerId: '2.1', betreff: vorlage.betreff, inhalt: vorlage.inhalt,
+    id: Date.now(), typ: typ, status: 'Entwurf', ordnerId: '2.1', betreff: vorlage.betreff, inhalt: vorlage.inhalt, empfangsbestaetigung: typ !== 'frei',
     sachverhalt: sachverhalt, brieftext: schreibenStandardBrieftext(typ, sachverhalt), thema: (vorschlag || {}).thema ? pdfKurzThema(vorschlag.thema) : (notiz ? pdfKurzThema(notiz.text) : ''),
     dateiThema: dateiKurzThema((vorschlag || {}).dateiThema || (vorschlag || {}).thema || (notiz ? notiz.text : '')),
     empfaenger: { firma: empfaenger.firma || '', strasse: empfaenger.strasse || '', plzOrt: empfaenger.plzOrt || '', ansprechpartner: empfaenger.ansprechpartner || '', quelle: empfaenger.quelle || '' },
@@ -6346,6 +6364,11 @@ async function kiHinweisInNotizUebernehmen(notiz, hinweis, projekt){
   return String(await kiCall(sys, [{ role: 'user', content: user }], { maxTokens: 900, verbosity: 'low' }) || '').trim().slice(0, 10000);
 }
 async function kiSchreibenText(schreiben, projekt){
+  if (schreiben.typ === 'frei') {
+    const anweisung = 'Überarbeite den Brieftext sprachlich als professionelles Schreiben. Erhalte Fakten und Absätze. Füge keine Rechts- oder VOB-Verweise, Anrede oder Grußformel hinzu. Gib nur den Brieftext aus.';
+    const entwurf = 'Betreff: ' + schreiben.betreff + '\n\n' + schreibenBrieftext(schreiben);
+    return kiCall(anweisung, [{ role: 'user', content: entwurf }], { maxTokens: 2500, verbosity: 'medium' });
+  }
   const notiz = (projekt.notizen || []).find(n => n.id === schreiben.notizId);
   const T = SCHREIBEN_TYPEN[schreiben.typ] || {};
   const kutter = schreiben.templateVersion === 'kutter-2026';
@@ -8006,6 +8029,11 @@ function loadJsPDFv4(){
 }
 const SCHREIBEN_PAGE_W = 780;
 const SCHREIBEN_PAGE_H = Math.round(SCHREIBEN_PAGE_W * 297 / 210);
+const SCHREIBEN_EMPFANGSTEXT = 'Hiermit bestätigen wir den Erhalt der oben genannten Anmeldung.';
+const SCHREIBEN_EMPFANGSFELDER = [[23,'Ort'],[86,'Datum'],[149,'Stempel/Unterschrift']];
+function schreibenMitEmpfang(s){
+  return s.empfangsbestaetigung ?? (s.templateVersion === 'kutter-2026' && s.typ !== 'frei');
+}
 function schreibenMm(mm){ return mm * SCHREIBEN_PAGE_W / 210; }
 function schreibenTextZeilen(value){
   const raw = String(value || '');
@@ -8026,12 +8054,13 @@ function schreibenTextZeilen(value){
     }
     i += 1;
   }
-  if (start < raw.length || !lines.length) lines.push({ start, end: raw.length });
+  lines.push({ start, end: raw.length });
   return lines;
 }
-function schreibenSeiten(text){
+function schreibenSeiten(text, mitEmpfang){
   const raw = String(text || ''), lines = schreibenTextZeilen(raw), pages = [];
-  const firstFinal = 15, firstFlow = 27, continuationFinal = 28, continuationFlow = 41, minLast = 4;
+  const firstFinal = mitEmpfang ? 15 : 20, firstFlow = 27;
+  const continuationFinal = mitEmpfang ? 28 : 34, continuationFlow = 41, minLast = 4;
   let at = 0;
   function add(count){
     const start = lines[at] ? lines[at].start : raw.length;
@@ -8052,7 +8081,7 @@ function SchreibenEditableText({ value, onChange, onBlur, style, singleLine, ari
   React.useLayoutEffect(() => {
     const el = ref.current;
     const next = String(value || '');
-    if (!el || el.innerText === next) return;
+    if (!singleLine || !el || el.innerText === next) return;
     const focused = document.activeElement === el;
     let caret = next.length;
     if (focused) {
@@ -8071,18 +8100,29 @@ function SchreibenEditableText({ value, onChange, onBlur, style, singleLine, ari
         range.setStart(node, offset); range.collapse(true); sel.removeAllRanges(); sel.addRange(range);
       } catch (err) {}
     }
-  }, [value]);
+  }, [value, singleLine]);
+  const fieldStyle = {
+    outline: 'none', whiteSpace: singleLine ? 'nowrap' : 'pre-wrap', overflow: 'hidden', minWidth: 1, ...style,
+    background: 'rgba(26,111,212,.10)', boxShadow: 'inset 0 0 0 1px rgba(26,111,212,.24)', borderRadius: 2
+  };
+  if (!singleLine) return e('textarea', {
+    value, 'aria-label': ariaLabel, 'data-schreiben-editable': 'true',
+    onChange: ev => onChange(ev.currentTarget.value), onBlur, title: 'Direkt bearbeitbar',
+    style: { ...fieldStyle, appearance: 'none', resize: 'none', border: 0, padding: 0, margin: 0,
+      boxSizing: 'border-box', fontFamily: 'inherit', color: 'inherit', overflowWrap: 'anywhere' }
+  });
   return e('div', { ref, contentEditable: true, suppressContentEditableWarning: true, role: 'textbox', 'aria-label': ariaLabel, 'data-schreiben-editable': 'true',
-    onKeyDown: ev => { if (singleLine && ev.key === 'Enter') { ev.preventDefault(); ev.currentTarget.blur(); } },
-    onInput: ev => onChange && onChange(singleLine ? ev.currentTarget.innerText.replace(/[\r\n]+/g, ' ') : ev.currentTarget.innerText),
+    onKeyDown: ev => { if (ev.key === 'Enter') { ev.preventDefault(); ev.currentTarget.blur(); } },
+    onInput: ev => onChange && onChange(ev.currentTarget.innerText.replace(/[\r\n]+/g, ' ')),
     onBlur: () => onBlur && onBlur(),
     title: 'Direkt bearbeitbar',
-    style: { outline: 'none', whiteSpace: singleLine ? 'nowrap' : 'pre-wrap', overflow: 'hidden', minWidth: 1, ...style,
-      background: 'rgba(26,111,212,.10)', boxShadow: 'inset 0 0 0 1px rgba(26,111,212,.24)', borderRadius: 2 } });
+    style: fieldStyle });
 }
 function SchreibenDokument({ schreiben, projekt, onTextChange, onFieldChange, onCommit, pageRefs }){
   const T = SCHREIBEN_TYPEN[schreiben.typ] || SCHREIBEN_TYPEN.behinderung;
-  const empfaenger = schreiben.empfaenger || {}, pages = schreibenSeiten(schreibenBrieftext(schreiben));
+  const frei = schreiben.typ === 'frei';
+  const mitEmpfang = schreibenMitEmpfang(schreiben);
+  const empfaenger = schreiben.empfaenger || {}, pages = schreibenSeiten(schreibenBrieftext(schreiben), mitEmpfang);
   const px = schreibenMm;
   const baseFont = 'Arial, Helvetica, sans-serif';
   const abs = (left, top, extra) => ({ position: 'absolute', left: px(left), top: px(top), ...extra });
@@ -8102,7 +8142,7 @@ function SchreibenDokument({ schreiben, projekt, onTextChange, onFieldChange, on
   return e('div', { style: { width: SCHREIBEN_PAGE_W, margin: '0 auto', display: 'grid', gap: 14 } },
     pages.map((page, pageIndex) => {
       const bodyTop = page.first ? 117.5 : 45;
-      const bodyBottom = page.last ? 198 : 262;
+      const bodyBottom = page.last ? (mitEmpfang ? 198 : 223) : 262;
       const bodyLines = schreibenTextZeilen(page.text).length;
       const bodyEndMm = bodyTop + Math.max(1, bodyLines) * 5.2;
       const grussY = Math.max(bodyEndMm + 6, page.first ? 157 : 64);
@@ -8123,10 +8163,12 @@ function SchreibenDokument({ schreiben, projekt, onTextChange, onFieldChange, on
           e('div', { style: abs(165, 83, { fontSize: 14.7, fontWeight: 700 }) }, 'Nummer:'),
           field('nummer', Math.max(1, parseInt(schreiben.nummer, 10) || 1), abs(188, 83, { width: px(10), fontSize: 14.7, fontWeight: 700 }), true),
           e('div', { style: abs(23, 90, { fontSize: 14.7, fontWeight: 700 }) }, 'Hier:'),
-          e('div', { style: abs(36, 90, { width: px(125), fontSize: 14.7, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }) }, briefTitel),
+          frei
+            ? e('div', { style: abs(36, 90, { width: px(125), maxHeight: px(15), overflow: 'hidden', overflowWrap: 'anywhere', fontSize: 14.7, lineHeight: px(5) + 'px', fontWeight: 700 }) }, schreiben.betreff)
+            : e('div', { style: abs(36, 90, { width: px(125), fontSize: 14.7, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }) }, briefTitel),
           e('div', { style: abs(165, 90, { fontSize: 14.7, fontWeight: 700 }) }, 'Revision:'),
           field('revision', Math.max(0, parseInt(schreiben.revision, 10) || 0), abs(188, 90, { width: px(10), fontSize: 14.7, fontWeight: 700 }), true),
-          field('thema', pdfKurzThema(schreiben.thema), abs(36, 97, { width: px(151), fontSize: 14.7, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }), true),
+          !frei && field('thema', pdfKurzThema(schreiben.thema), abs(36, 97, { width: px(151), fontSize: 14.7, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }), true),
           e('div', { style: abs(23, 108, { fontSize: 14.7 }) }, 'Sehr geehrte Damen und Herren,'))
         : e(React.Fragment, null,
           e('div', { style: abs(23, 34, { width: px(164), fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap', overflow: 'hidden' }) }, 'Fortsetzung: ' + (SCHREIBEN_DATEITYP[schreiben.typ] || T.label)),
@@ -8138,8 +8180,9 @@ function SchreibenDokument({ schreiben, projekt, onTextChange, onFieldChange, on
           e('div', { style: abs(23, grussY + 12, { fontSize: 14.7, lineHeight: px(5) + 'px', fontWeight: 700 }) }, e('div', null, 'KUTTER HTS GmbH'), e('div', null, 'Hoch-, Tief- und Straßenbau')),
           e('img', { src: KUTTER_UNTERSCHRIFT_DATA, alt: '', style: abs(23, grussY + 21, { width: px(27.5), height: px(12.4), objectFit: 'contain' }) }),
           e('div', { style: abs(23, grussY + 35, { fontSize: 14.7 }) }, 'i.A. Robin Kraus'),
-          e('div', { style: abs(23, 241, { fontSize: 14.7 }) }, 'Hiermit bestätigen wir den Erhalt der oben genannten Anmeldung.'),
-          [[23,'Ort'],[86,'Datum'],[149,'Stempel/Unterschrift']].map(([x,label]) => e('div', { key: label, style: abs(x, 264, { width: px(43), paddingTop: px(2), borderTop: '1px dashed #333', fontSize: label === 'Stempel/Unterschrift' ? 12 : 14, textAlign: 'left' }) }, label)))
+          mitEmpfang && e(React.Fragment, null,
+            e('div', { style: abs(23, 241, { fontSize: 14.7 }) }, SCHREIBEN_EMPFANGSTEXT),
+            SCHREIBEN_EMPFANGSFELDER.map(([x,label]) => e('div', { key: label, style: abs(x, 264, { width: px(43), paddingTop: px(2), borderTop: '1px dashed #333', fontSize: label === 'Stempel/Unterschrift' ? 12 : 14, textAlign: 'left' }) }, label))))
       );
     }));
 }
@@ -8151,7 +8194,19 @@ async function schreibenPdfVonElementen(elemente, s, projekt){
     const el = elemente[i];
     const scale = Math.min(4, Math.max(2.5, 2480 / (el.scrollWidth || SCHREIBEN_PAGE_W)));
     const canvas = await h2c(el, { scale, backgroundColor: '#ffffff', useCORS: true, windowWidth: el.scrollWidth, windowHeight: el.scrollHeight,
-      onclone: cloned => cloned.querySelectorAll('[data-schreiben-editable]').forEach(node => { node.style.background = 'transparent'; node.style.boxShadow = 'none'; }) });
+      onclone: cloned => cloned.querySelectorAll('[data-schreiben-editable]').forEach(node => {
+        if (node.tagName === 'TEXTAREA') {
+          const text = cloned.createElement('div');
+          text.style.cssText = node.style.cssText;
+          text.style.background = 'transparent';
+          text.style.boxShadow = 'none';
+          text.textContent = node.value;
+          node.replaceWith(text);
+        } else {
+          node.style.background = 'transparent';
+          node.style.boxShadow = 'none';
+        }
+      }) });
     if (i) doc.addPage('a4', 'portrait');
     doc.addImage(canvas.toDataURL('image/png'), 'PNG', 0, 0, 210, 297, undefined, 'FAST');
   }
@@ -8178,6 +8233,15 @@ function schreibenPdf(s, projekt, elemente){
         y += 5.5;
       });
     });
+    if (schreibenMitEmpfang(s)) {
+      if (y + 35 > 297 - MB) { doc.addPage(); y = MT; }
+      doc.setFont('helvetica', 'normal');
+      doc.text(SCHREIBEN_EMPFANGSTEXT, ML, y + 6);
+      SCHREIBEN_EMPFANGSFELDER.forEach(([x, label]) => {
+        doc.line(x, y + 28, x + 43, y + 28);
+        doc.text(label, x, y + 34);
+      });
+    }
     doc.setFont('helvetica', 'normal'); doc.setFontSize(7); doc.setTextColor(150);
     doc.text('Entwurf, erstellt mit Bauzeitenplan v' + APP_VERSION + ', vor Versand fachlich prüfen. Keine Rechtsberatung.', ML, 291);
     doc.save(schreibenDateiname(s, projekt));
@@ -8559,15 +8623,17 @@ function SchreibenPanel({ projekt, patch, toast, openId, setOpenId, openKiKey, t
   const akt = draftDoc || (openId != null ? schreiben.find(s => s.id === openId) : null);
 
   // Editor-Puffer lokal (kein Patch pro Tastendruck) – bei Wechsel des offenen Schreibens neu laden
-  const [buf, setBuf] = uS({ betreff: '', inhalt: '', sachverhalt: '', brieftext: '', thema: '', dateiThema: '', empfaenger: {}, empfaengerKandidaten: [], empfaengerAusgeschlossen: [], nummer: 1, revision: 0, erstellt: '', status: 'Entwurf' });
+  const [buf, setBuf] = uS({ betreff: '', inhalt: '', sachverhalt: '', brieftext: '', thema: '', dateiThema: '', empfangsbestaetigung: false, empfaenger: {}, empfaengerKandidaten: [], empfaengerAusgeschlossen: [], nummer: 1, revision: 0, erstellt: '', status: 'Entwurf' });
   uE(() => { if (akt) setBuf({
     betreff: akt.betreff || '', inhalt: akt.inhalt || '', sachverhalt: akt.sachverhalt || '', brieftext: schreibenBrieftext(akt), thema: akt.thema || '', dateiThema: akt.dateiThema || dateiKurzThema(akt.thema || akt.betreff),
+    empfangsbestaetigung: schreibenMitEmpfang(akt),
     empfaenger: { firma: '', strasse: '', plzOrt: '', ansprechpartner: '', ...(akt.empfaenger || {}) },
     empfaengerKandidaten: (akt.empfaengerKandidaten || []).map(k => ({ ...k })), empfaengerAusgeschlossen: [...(akt.empfaengerAusgeschlossen || [])],
     nummer: akt.nummer || 1, revision: akt.revision || 0, erstellt: /^\d{4}-\d{2}-\d{2}$/.test(String(akt.erstellt || '')) ? akt.erstellt : toISO(new Date()), status: akt.status || 'Entwurf'
   }); setAdresseOffen(false); }, [openId, draftDoc && draftDoc.id]);
   function standAusBuf(extra){ return {
-    ...akt, betreff: buf.betreff, inhalt: buf.inhalt, sachverhalt: buf.sachverhalt, brieftext: buf.brieftext, thema: pdfKurzThema(buf.thema), dateiThema: dateiKurzThema(buf.dateiThema || buf.thema), status: buf.status || akt.status || 'Entwurf',
+    ...akt, betreff: buf.betreff, inhalt: buf.inhalt, sachverhalt: buf.sachverhalt, brieftext: buf.brieftext, thema: pdfKurzThema(buf.thema), dateiThema: dateiKurzThema(akt.typ === 'frei' ? buf.betreff : (buf.dateiThema || buf.thema)), status: buf.status || akt.status || 'Entwurf',
+    empfangsbestaetigung: buf.empfangsbestaetigung,
     empfaenger: { ...(buf.empfaenger || {}) }, empfaengerKandidaten: (buf.empfaengerKandidaten || []).map(k => ({ ...k })), empfaengerAusgeschlossen: [...(buf.empfaengerAusgeschlossen || [])], nummer: Math.max(1, parseInt(buf.nummer, 10) || 1), revision: Math.max(0, parseInt(buf.revision, 10) || 0),
     erstellt: /^\d{4}-\d{2}-\d{2}$/.test(String(buf.erstellt || '')) ? buf.erstellt : akt.erstellt, geaendert: toISO(new Date()), ...(extra || {})
   }; }
@@ -8613,11 +8679,11 @@ function SchreibenPanel({ projekt, patch, toast, openId, setOpenId, openKiKey, t
     if (akt && akt.templateVersion === 'kutter-2026') {
       const em = buf.empfaenger || {};
       if (!em.firma || !em.strasse || !em.plzOrt) { toast('Bitte Empfänger, Straße sowie PLZ und Ort vollständig eintragen', ''); return; }
-      if (!String(buf.thema || '').trim()) { toast('Bitte ein Kurzthema eintragen', ''); return; }
+      if (akt.typ === 'frei' ? !buf.betreff.trim() : !String(buf.thema || '').trim()) { toast(akt.typ === 'frei' ? 'Bitte einen Betreff eintragen' : 'Bitte ein Kurzthema eintragen', ''); return; }
       if (!String(buf.brieftext || '').trim()) { toast('Bitte den Brieftext ergänzen', ''); return; }
     }
     commitBuf();
-    schreibenPdf({ ...akt, betreff: buf.betreff, inhalt: buf.inhalt, sachverhalt: buf.sachverhalt, brieftext: buf.brieftext, thema: pdfKurzThema(buf.thema), dateiThema: dateiKurzThema(buf.dateiThema || buf.thema), empfaenger: { ...(buf.empfaenger || {}) }, nummer: buf.nummer, revision: buf.revision, erstellt: buf.erstellt }, projekt, schreibenPageRefs.current.filter(Boolean))
+    schreibenPdf(standAusBuf(), projekt, schreibenPageRefs.current.filter(Boolean))
       .then(() => toast('PDF erstellt', 'success'))
       .catch(err => toast('PDF-Fehler: ' + err.message, ''));
   }
@@ -8629,6 +8695,7 @@ function SchreibenPanel({ projekt, patch, toast, openId, setOpenId, openKiKey, t
   if (akt) {
 
     const kutter = akt.templateVersion === 'kutter-2026';
+    const festerBetreff = kutter && akt.typ !== 'frei';
     const kandidaten = empfaengerKandidaten({ ...akt, ...buf }, projekt);
     function waehleAdresse(k){
       if (!k) return;
@@ -8660,8 +8727,8 @@ function SchreibenPanel({ projekt, patch, toast, openId, setOpenId, openKiKey, t
       e('div', { style: M_CARD },
         e('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginBottom: 10 } },
           e('div', { style: { flex: 1, minWidth: 220 } },
-            e('label', { style: { ...M_LBL, display: 'block', marginBottom: 4 } }, kutter ? 'Schreibenstyp' : 'Betreff'),
-            e('input', { value: kutter ? (SCHREIBEN_BRIEFTITEL[akt.typ] || buf.betreff) : buf.betreff, readOnly: kutter, onChange: ev => setBuf(b => ({ ...b, betreff: ev.target.value })), onBlur: () => commitBuf(), style: { ...M_INPUT, background: kutter ? C.surface2 : C.surface } })),
+            e('label', { htmlFor: 'schreiben-betreff', style: { ...M_LBL, display: 'block', marginBottom: 4 } }, festerBetreff ? 'Schreibenstyp' : 'Betreff'),
+            e('input', { id: 'schreiben-betreff', value: festerBetreff ? (SCHREIBEN_BRIEFTITEL[akt.typ] || buf.betreff) : buf.betreff, readOnly: festerBetreff, onChange: ev => setBuf(b => ({ ...b, betreff: ev.target.value })), onBlur: () => commitBuf(), style: { ...M_INPUT, background: festerBetreff ? C.surface2 : C.surface } })),
           e('div', null,
             e('label', { style: { ...M_LBL, display: 'block', marginBottom: 4 } }, 'Status'),
             e('select', { value: buf.status || akt.status, onChange: ev => draftDoc ? setBuf(b => ({ ...b, status: ev.target.value })) : setStatus(akt.id, ev.target.value), style: { ...M_INPUT, width: 130, height: 29 } },
@@ -8700,13 +8767,23 @@ function SchreibenPanel({ projekt, patch, toast, openId, setOpenId, openKiKey, t
             e('input', { value: abnahmeBriefwert(buf.brieftext, label), placeholder,
               onChange: ev => setBuf(b => ({ ...b, brieftext: abnahmeBriefwertSetzen(b.brieftext, label, ev.target.value) })),
               onBlur: () => commitBuf(), style: { ...M_INPUT, height: 34 } })))),
-        kutter && e('div', { style: { marginBottom: 10 } },
+        festerBetreff && e('div', { style: { marginBottom: 10 } },
           e('label', { style: { ...M_LBL, display: 'block', marginBottom: 4 } }, 'Kurzthema'),
           // Breite auf die zulässige Zeichenzahl (maxLength 62) begrenzt statt volle Zeile
           e('input', { value: buf.thema, maxLength: 62, placeholder: 'z. B. fehlende Leitungsfreigabe', onChange: ev => { const thema = String(ev.target.value || '').slice(0, 62); setBuf(b => ({ ...b, thema, dateiThema: dateiKurzThema(thema) })); }, onBlur: () => commitBuf(), style: { ...M_INPUT, maxWidth: '62ch' } })),
+        e('label', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 10, fontSize: 12 } },
+          e('input', { type: 'checkbox', checked: buf.empfangsbestaetigung, onChange: ev => {
+            const empfangsbestaetigung = ev.target.checked;
+            setBuf(b => ({ ...b, empfangsbestaetigung }));
+            if (!draftDoc) commitBuf({ empfangsbestaetigung });
+          } }), 'Empfangsbestätigung anzeigen'),
         !kutter && e('label', { style: { ...M_LBL, display: 'block', marginBottom: 4 } }, 'Schreiben'),
         !kutter && e('textarea', { value: buf.inhalt, onChange: ev => setBuf(b => ({ ...b, inhalt: ev.target.value })), onBlur: () => commitBuf(), spellCheck: true,
           style: { ...M_INPUT, minHeight: 420, resize: 'vertical', lineHeight: 1.55, fontSize: 12.5, whiteSpace: 'pre-wrap' } }),
+        !kutter && buf.empfangsbestaetigung && e('div', { style: { padding: '12px 0', fontSize: 13 } },
+          e('div', null, SCHREIBEN_EMPFANGSTEXT),
+          e('div', { style: { display: 'flex', gap: 24, marginTop: 32 } },
+            SCHREIBEN_EMPFANGSFELDER.map(([, label]) => e('div', { key: label, style: { flex: 1, borderTop: '1px dashed' } }, label)))),
         kutter && e('div', { style: { margin: '12px -4px 0', padding: '12px 4px', overflowX: 'auto', background: C.surface2, borderTop: '1px solid ' + C.border, borderBottom: '1px solid ' + C.border } },
           e('div', { style: { width: SCHREIBEN_PAGE_W, margin: '0 auto' } },
             e(SchreibenDokument, {
