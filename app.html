@@ -554,7 +554,7 @@ function isAncestorOf(potentialAncestorId, descendantId, allRows){
 // ─── APP-VERSION ─────────────────────────────────────────────────────────────
 // Schema: MAJOR.MINOR. Kleine App-Änderungen erhöhen MINOR;
 // die Hauptzahl steigt nur bei einer großen neuen Entwicklungsstufe.
-const APP_VERSION = '5.56';
+const APP_VERSION = '5.57';
 
 // ─── DESIGN ──────────────────────────────────────────────────────────────────
 const C={
@@ -661,20 +661,32 @@ function ganttTodayBand(weeks,cellW,daysPerWeek,now=new Date()){
   const width=cellW/daysPerWeek;
   return {left:wi*cellW+off*width,width};
 }
-function ganttTodayWeekBackground(weekIndex,todayIndex,daysPerWeek,now=new Date(),alpha=.055){
-  if(weekIndex!==todayIndex)return 'transparent';
-  const off=(ganttClock(now).date.getUTCDay()||7)-1;
-  // Die gesamte laufende Kalenderwoche erhält eine sehr leichte Grünfläche.
-  // Der heutige Tag wird darin noch einmal kräftiger hervorgehoben. So bleibt
-  // die Orientierung auch in der Wochenansicht erhalten, ohne Balken zu überdecken.
-  if(off>=daysPerWeek)return 'rgba(22,163,74,.026)';
-  const left=off/daysPerWeek*100,right=(off+1)/daysPerWeek*100;
-  return 'linear-gradient(to right,rgba(22,163,74,.026) 0%,rgba(22,163,74,.026) '+left+'%,rgba(22,163,74,'+(alpha+.026)+') '+left+'%,rgba(22,163,74,'+(alpha+.026)+') '+right+'%,rgba(22,163,74,.026) '+right+'%,rgba(22,163,74,.026) 100%)';
+// Das Raster ist rein optisch. Als Hintergrund benötigt es keine Kalenderzellen pro Zeile.
+function ganttGridStyle(cellW,daysPerWeek,dayView,todayIdx,todayDate){
+  const dayW=cellW/daysPerWeek;
+  const weekLines='linear-gradient(to right,transparent calc(100% - 1px),'+C.border2+' 0)';
+  const dayLines=dayView
+    ? 'repeating-linear-gradient(to right,transparent 0 '+(dayW-1)+'px,rgba(0,0,0,.05) '+(dayW-1)+'px '+dayW+'px)'
+    : 'none';
+  const weekTint='rgba(22,163,74,.026)', dayTint='rgba(22,163,74,.081)';
+  const weekday=(todayDate.getUTCDay()||7)-1;
+  let today='none';
+  if(todayIdx>=0){
+    today=weekday>=daysPerWeek
+      ? 'linear-gradient('+weekTint+','+weekTint+')'
+      : 'linear-gradient(to right,'+weekTint+' 0 '+(weekday*dayW)+'px,'+dayTint+' 0 '+((weekday+1)*dayW)+'px,'+weekTint+' 0)';
+  }
+  return {
+    backgroundImage:[weekLines,dayLines,today].join(','),
+    backgroundSize:Array(3).fill(cellW+'px 100%').join(','),
+    backgroundPosition:'0 0,0 0,'+Math.max(0,todayIdx)*cellW+'px 0',
+    backgroundRepeat:'repeat-x,repeat-x,no-repeat'
+  };
 }
 function useGanttClock(){
   const [now,setNow]=useState(()=>new Date());
   useEffect(()=>{
-    const refresh=()=>setNow(new Date());
+    const refresh=()=>{if(!document.hidden)setNow(new Date());};
     const timer=setInterval(refresh,30000);
     window.addEventListener('focus',refresh);
     document.addEventListener('visibilitychange',refresh);
@@ -971,12 +983,7 @@ function renderPortfolioCanvas(projekte, weeks, cellW, opts) {
   // ── Auslastungszeile ──
   if (showAusl) {
     const aY = TITLE_H + HDR_H;
-    const ausl = weeks.map(w => {
-      const wStart = w.monday, wEnd = new Date(wStart); wEnd.setUTCDate(wEnd.getUTCDate() + 6);
-      let c = 0;
-      for (const p of projekte) { const sp = getProjektSpanne(p.vorgaenge); if (!sp) continue; if (parseISO(sp.start) <= wEnd && parseISO(sp.end) >= wStart) c++; }
-      return c;
-    });
+    const ausl = calcAuslastung(projekte, weeks);
     const maxAusl = Math.max(1, ...ausl);
     ctx.fillStyle = C.surface2; ctx.fillRect(0, aY, totalW, AUSL_H);
     ctx.strokeStyle = C.border; ctx.lineWidth = 0.5;
@@ -3114,16 +3121,17 @@ function buildPortfolioWeeks(projekte) {
 
 // ─── Auslastungs-Chart: wie viele Projekte laufen pro KW ─────────────────────
 function calcAuslastung(projekte, weeks) {
+  const zeitraeume = [];
+  for (const p of projekte) {
+    const span = getProjektSpanne(p.vorgaenge);
+    if (span) zeitraeume.push({ start: +parseISO(span.start), end: +parseISO(span.end) });
+  }
   return weeks.map(w => {
-    const wStart = w.monday;
-    const wEnd = new Date(wStart); wEnd.setUTCDate(wEnd.getUTCDate() + 6);
+    const wStart = w.monday.getTime();
+    const wEnd = wStart + 6 * 86400000;
     let count = 0;
-    for (const p of projekte) {
-      const span = getProjektSpanne(p.vorgaenge);
-      if (!span) continue;
-      const pStart = parseISO(span.start);
-      const pEnd = parseISO(span.end);
-      if (pStart <= wEnd && pEnd >= wStart) count++;
+    for (const span of zeitraeume) {
+      if (span.start <= wEnd && span.end >= wStart) count++;
     }
     return count;
   });
@@ -3201,7 +3209,7 @@ function NeuBauleiterModal({ bauleiterListe, onCreate, onClose }) {
 // Vertikale Scrollposition der Bauleiteransicht (P6): nur im Speicher, überlebt die Navigation
 // Projekt↔Portfolio, wird aber bei vollem Reload zurückgesetzt (Startpräferenz = frische Portfolio-Ansicht).
 let _bzBauleiterScrollTop = 0;
-function Bauleiteransicht({ projekte: alleProjekte, onProjektOpen, onProjekteChange, bauleiterListe, onBauleiterListeChange, selectedBauleiter, onSelectBauleiter, onAddBauleiter, onDeleteBauleiter, onGoTeam, logoData, onLogoDataChange, qrUrl, onQrUrlChange }) {
+function Bauleiteransicht({ projekte: alleProjekte, onProjektOpen, onProjekteChange, bauleiterListe, selectedBauleiter, onSelectBauleiter, onAddBauleiter, onDeleteBauleiter, onGoTeam, logoData, onLogoDataChange, qrUrl, onQrUrlChange }) {
   const {useState: uS, useRef: uR, useEffect: uE} = React;
 
   // Nach Bauleiter filtern ('*' = Alle Projekte zeigen)
@@ -3498,6 +3506,8 @@ function Bauleiteransicht({ projekte: alleProjekte, onProjektOpen, onProjekteCha
   const now=useGanttClock();
   const todayIdx = todayWeekIdx(weeks,now);
   const todayX = ganttTodayX(weeks,cellW,daysPerWeek,now);
+  const todayDate = ganttClock(now).date;
+  const gridStyle = ganttGridStyle(cellW,daysPerWeek,dayView,todayIdx,todayDate);
 
   const auslastung = calcAuslastung(projekte, weeks);
   const maxAuslastung = Math.max(1, ...auslastung);
@@ -4105,7 +4115,7 @@ function Bauleiteransicht({ projekte: alleProjekte, onProjektOpen, onProjekteCha
                   e('div', { style: { display: 'flex', flex: 1 } },
                     (showWeekends ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]).map(d => {
                       const dd = new Date(w.monday); dd.setUTCDate(dd.getUTCDate() + d);
-                      const isToday2 = toISO(dd) === ganttClock(now).iso;
+                      const isToday2 = dd.getTime() === todayDate.getTime();
                       const isLast = d === (showWeekends ? 6 : 4);
                       return e('div', { key: d, style: { width: dayW, flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', borderRight: isLast ? 'none' : '1px solid rgba(0,0,0,.07)', background: isToday2 ? 'rgba(22,163,74,.12)' : 'transparent' } },
                         e('span', { style: { fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', fontSize: 8, fontWeight: 600, color: isToday2 ? C.todayLine : d >= 5 ? C.textDim : C.text, lineHeight: 1.1 } }, DAY_NAMES[d]),
@@ -4220,15 +4230,9 @@ function Bauleiteransicht({ projekte: alleProjekte, onProjektOpen, onProjekteCha
 
               return e('div', {
                 key: p.id,
-                style: { height: projRowHeights[pi], width: totalW, display: 'flex', alignItems: 'flex-start', borderBottom: '1px solid ' + C.border, position: 'relative', background: rowBg,
+                style: { height: projRowHeights[pi], width: totalW, display: 'flex', alignItems: 'flex-start', borderBottom: '1px solid ' + C.border, position: 'relative', backgroundColor: rowBg, ...gridStyle,
                   boxShadow: isOverR ? ('inset 0 ' + (projDragOver.pos === 'top' ? '2px' : '-2px') + ' 0 ' + C.accent) : 'none' }
               },
-                // Gitternetz (in Tagesansicht mit Tages-Linien)
-                weeks.map((_, i) => !dayView
-                  ? e('div', { key: i, style: { width: cellW, height: '100%', flexShrink: 0, borderRight: '1px solid ' + C.border2, background: ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now) } })
-                  : e('div', { key: i, style: { width: cellW, height: '100%', flexShrink: 0, borderRight: '1px solid ' + C.border2, display: 'flex', background: ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now) } },
-                      (showWeekends ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]).map(d => e('div', { key: d, style: { width: dayW, height: '100%', borderRight: d < (daysPerWeek - 1) ? '1px solid rgba(0,0,0,.05)' : 'none' } })))),
-
                 // Projekt-Balken
                 barLeft !== null && e('div', {
                   style: {
@@ -4763,6 +4767,8 @@ function Teamansicht({ projekte, onProjekteChange, bauleiterListe, onAddBauleite
   const now=useGanttClock();
   const todayIdx = todayWeekIdx(weeks,now);
   const todayX = ganttTodayX(weeks,cellW,daysPerWeek,now);
+  const todayDate = ganttClock(now).date;
+  const gridStyle = ganttGridStyle(cellW,daysPerWeek,dayView,todayIdx,todayDate);
 
   // ── Status-Statistik über ALLE Team-Projekte (für die StatButtons) – identisch zur Bauleiteransicht ──
   const projStatusT = p => computeStatus(Math.round(weightedIstPct(p.vorgaenge)));
@@ -5034,7 +5040,7 @@ function Teamansicht({ projekte, onProjekteChange, bauleiterListe, onAddBauleite
                     e('div', { style: { height: 14, display: 'flex', alignItems: 'center', justifyContent: 'center', background: isTod ? 'rgba(22,163,74,.08)' : C.surface2, borderBottom: '1px solid ' + C.border } },
                       e('span', { style: { fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', fontSize: 9, fontWeight: 700, color: isTod ? C.todayLine : C.accent } }, 'KW' + String(w.kw).padStart(2, '0'))),
                     e('div', { style: { display: 'flex', flex: 1 } },
-                      (showWeekends ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]).map(d => { const dd = new Date(w.monday); dd.setUTCDate(dd.getUTCDate() + d); const isToday2 = toISO(dd) === ganttClock(now).iso; const isLast = d === (showWeekends ? 6 : 4);
+                      (showWeekends ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]).map(d => { const dd = new Date(w.monday); dd.setUTCDate(dd.getUTCDate() + d); const isToday2 = dd.getTime() === todayDate.getTime(); const isLast = d === (showWeekends ? 6 : 4);
                         return e('div', { key: d, style: { width: dayW, flexShrink: 0, display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center', borderRight: isLast ? 'none' : '1px solid rgba(0,0,0,.07)', background: isToday2 ? 'rgba(22,163,74,.12)' : 'transparent' } },
                           e('span', { style: { fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', fontSize: 8, fontWeight: 600, color: isToday2 ? C.todayLine : d >= 5 ? C.textDim : C.text, lineHeight: 1.1 } }, DAY_NAMES[d]),
                           e('span', { style: { fontFamily: 'ui-monospace,SFMono-Regular,Menlo,monospace', fontSize: 8, color: isToday2 ? C.todayLine : C.textDim, lineHeight: 1.2 } }, fmtDDMM(dd).slice(0, 3)));
@@ -5046,10 +5052,7 @@ function Teamansicht({ projekte, onProjekteChange, bauleiterListe, onAddBauleite
             // ── Bauleiter-Gantt-Zeilen ──
             e('div', { style: { position: 'relative' } },
               showToday && todayX >= 0 && e('div', { 'data-bz-role':'gantt-today', style: { position: 'absolute', top: 0, bottom: 0, left: todayX, width: 2, background: C.todayLine, opacity: .6, zIndex: 5, pointerEvents: 'none' } }),
-              rows.map((r, ri) => e('div', { key: r.name, style: { height: rowHeight(r), width: totalW, position: 'relative', borderBottom: '1px solid ' + C.border, background: ri % 2 === 0 ? C.surface : C.bg } },
-                // Gitternetz: Wochenspalten + (ab Tagesansicht, Zoom>5) Tages-Trennlinien – identisch zu Bauleiter-/Projektansicht
-                weeks.map((_, i) => e('div', { key: i, style: { position: 'absolute', top: 0, bottom: 0, left: i * cellW, width: cellW, borderRight: '1px solid ' + C.border2, background: ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now), display: dayView ? 'flex' : 'block' } },
-                  dayView && (showWeekends ? [0, 1, 2, 3, 4, 5, 6] : [0, 1, 2, 3, 4]).map(d => e('div', { key: d, style: { width: dayW, height: '100%', borderRight: d < (daysPerWeek - 1) ? '1px solid rgba(0,0,0,.05)' : 'none' } })))),
+              rows.map((r, ri) => e('div', { key: r.name, style: { height: rowHeight(r), width: totalW, position: 'relative', borderBottom: '1px solid ' + C.border, backgroundColor: ri % 2 === 0 ? C.surface : C.bg, ...gridStyle } },
                 // Ziel-Lane-Markierung beim vertikalen Umsortieren (zeigt, wo der Balken landet)
                 (dragPreview && dragPreview.mode === 'reorder' && r.items.some(it => it.p.id === dragPreview.projektId)) && e('div', { style: { position: 'absolute', left: 0, right: 0, top: ROW_PAD + dragPreview.targetLane * LANE_H, height: BAR_H_T, borderRadius: 4, background: r.color + '14', border: '1.5px dashed ' + r.color + '99', zIndex: 2, pointerEvents: 'none' } }),
                 !r.isHidden && r.items.slice().sort((a, b) => a.span.start < b.span.start ? -1 : a.span.start > b.span.start ? 1 : 0).map((x, xi, sortedItems) => {
@@ -5511,10 +5514,10 @@ function Root() {
 
     function livePollDelay(){
       const idleMs = Date.now() - lastActivityRef.current;
-      if (idleMs < 60000) return 300;
-      if (idleMs < 300000) return 1000;
-      if (idleMs < 900000) return 2000;
-      return 3000;
+      if (idleMs < 60000) return 1500;
+      if (idleMs < 300000) return 3000;
+      if (idleMs < 900000) return 6000;
+      return 10000;
     }
 
     async function checkLiveRevision(){
@@ -5522,6 +5525,7 @@ function Root() {
       livePollBusyRef.current = true;
       try {
         const meta = await bzApiJson(accessMode?'access-revision':'revision');
+        if (stopped) return;
         const remoteRevision = +meta.revision || 0;
         const hadConnectionError = livePollErrorsRef.current >= 3;
         livePollErrorsRef.current = 0;
@@ -5581,6 +5585,7 @@ function Root() {
         setVorlageText(nextVorlage);
         setStorageStatus({ kind: 'saved', text: 'Live aktualisiert' });
       } catch (err) {
+        if (stopped) return;
         livePollErrorsRef.current += 1;
         if (livePollErrorsRef.current >= 3) {
           setStorageStatus(prev => (
@@ -5617,13 +5622,16 @@ function Root() {
       scheduleLivePoll(0);
     };
     window.addEventListener('focus', onVisible);
+    window.addEventListener('online', onVisible);
     document.addEventListener('visibilitychange', onVisible);
-    scheduleLivePoll(0);
+    // Der initiale Projektstand wurde gerade geladen. Die erste Prüfung kann warten.
+    scheduleLivePoll();
     return () => {
       stopped = true;
       if (timer) clearTimeout(timer);
       activityEvents.forEach(name => window.removeEventListener(name, markActivity, { capture: true }));
       window.removeEventListener('focus', onVisible);
+      window.removeEventListener('online', onVisible);
       document.removeEventListener('visibilitychange', onVisible);
     };
   }, [serverMode, serverReady, accessMode]);
@@ -5769,12 +5777,9 @@ function Root() {
       key: sp.id,
       projekt: sp,
       onBack: null,
-      shareMode: true,
       // patch darf auch eine Funktion (prev => teilPatch) sein – Stale-Snapshot-Schutz für die Module (Notizen etc.)
       onProjektChange: (patch) => setProjekte(prev => prev.map(p => p.id === sp.id ? { ...p, ...(typeof patch === 'function' ? patch(p) : patch) } : p)),
-      alleProjekte: projekte,
-      portfolioLogo: portfolioLogo,
-      bauleiterListe
+      portfolioLogo
     }));
   }
 
@@ -5783,7 +5788,7 @@ function Root() {
     if(projekt)return withStorageUi(e(ProjektShell,{
       key:projekt.id,projekt,onBack:null,accessRole:accessInfo.role,
       onProjektChange:(patch)=>setProjekte(prev=>prev.map(p=>({...p,...(typeof patch==='function'?patch(p):patch)}))),
-      alleProjekte:projekte,portfolioLogo:portfolioLogo,bauleiterListe:[]
+      portfolioLogo
     }));
   }
 
@@ -5796,9 +5801,7 @@ function Root() {
       onBack: goToBauleiterView,
       // patch darf auch eine Funktion (prev => teilPatch) sein – Stale-Snapshot-Schutz für die Module (Notizen etc.)
       onProjektChange: (patch) => setProjekte(prev => prev.map(p => p.id === activeProjektId ? { ...p, ...(typeof patch === 'function' ? patch(p) : patch) } : p)),
-      alleProjekte: projekte,
-      portfolioLogo: portfolioLogo,
-      bauleiterListe
+      portfolioLogo
     }));
   }
 
@@ -5827,7 +5830,6 @@ function Root() {
     onProjektOpen: handleProjektOpen,
     onProjekteChange: setProjekte,
     bauleiterListe,
-    onBauleiterListeChange: setBauleiterListe,
     selectedBauleiter,
     onSelectBauleiter: setSelectedBauleiter,
     logoData: portfolioLogo,
@@ -10039,7 +10041,7 @@ function KiBauzeitenplanModal({ projekt, onClose, onCreate, onAnalyse }){
 }
 
 // ─── PROJEKT-SHELL: Rahmen um AppPatched (Zurück-Button, Meta, Speichern) ─────
-function ProjektShell({ projekt, onBack, onProjektChange, alleProjekte, portfolioLogo, bauleiterListe, shareMode, accessRole }) {
+function ProjektShell({ projekt, onBack, onProjektChange, portfolioLogo, accessRole }) {
   const { useState: uS, useRef: uR, useEffect: uE } = React;
   const [polier, setPolier] = uS(() => projekt.polier || '');
   const [wert, setWert] = uS(() => projekt.wert || 0);
@@ -10237,19 +10239,14 @@ function ProjektShell({ projekt, onBack, onProjektChange, alleProjekte, portfoli
     e(AppPatched, {
       key: projekt.id,
       onBack: onBack,
-      shareMode: !!shareMode,
       accessRole: accessRole,
       shareProjekt: projekt,
-      alleProjekte: alleProjekte,
       onMeta: accessRole?null:() => setShowMetaModal(true),
       onAccess: accessRole?null:() => setShowAccessModal(true),
       onKiSettings: accessRole?null:() => setShowKiKey(true),
       onPlanDocuments: accessRole?null:bauzeitenplanAusDokumentenStarten,
       hasPlanDocuments: planDokumente.length > 0,
       kiPlanRequest: kiPlanRequest,
-      onWertChange: w => setWert(w),
-      // Beim Import den Baustellennamen aus der JSON übernehmen – aber NICHT, wenn er händisch geändert wurde
-      onImportName: rawProjName => { const cur = projektRef.current || projekt; if (!cur.nameManual) { const nm = siteNameFromProjName(rawProjName); if (nm) onProjektChange({ name: nm }); } },
       initV: projekt.vorgaenge,
       initAg: projekt.agColors,
       projectName: projekt.name,
@@ -10384,7 +10381,7 @@ function ProgressModal({v,onSave,onClose}){
 
 // ─── BAUSTELLENANSICHT (3. Ebene, unterste) – Gantt-Editor EINES Projekts ─────
 // und gibt Änderungen per Callback zurück.
-function AppPatched({ initV, initAg, projectName, projName: propProjName, onProjNameChange, initTS, initLD, inheritedLogo, onVChange, onAgChange, onTSChange, onLDChange, onBack, onMeta, onAccess, onKiSettings, onPlanDocuments, hasPlanDocuments, kiPlanRequest, onWertChange, onImportName, shareMode, accessRole, shareProjekt, alleProjekte, bereichNav, workspaceNav, moduleActive, moduleOverlay, modulePdfActive, onModulePdf }) {
+function AppPatched({ initV, initAg, projectName, projName: propProjName, onProjNameChange, initTS, initLD, inheritedLogo, onVChange, onAgChange, onTSChange, onLDChange, onBack, onMeta, onAccess, onKiSettings, onPlanDocuments, hasPlanDocuments, kiPlanRequest, accessRole, shareProjekt, bereichNav, workspaceNav, moduleActive, moduleOverlay, modulePdfActive, onModulePdf }) {
   const accessMode=!!accessRole,canEditPlan=accessRole!=='inspector';
   const[vorgaenge,setVorgaenge]=useState(()=>initV||[]);
   const[nextId,setNextId]=useState(()=>{const ids=initV.map(v=>v.id);return ids.length?Math.max(...ids)+1:15;});
@@ -10394,7 +10391,6 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   const[editId,setEditId]=useState(null);
   const[toast,setToast]=useState(null);
   const[labelOpen,setLabelOpen]=useState(()=>loadPref("labelOpen",true));useEffect(()=>{savePref("labelOpen",labelOpen);},[labelOpen]);
-  const topOpen=true;
   const[labelStyle,setLabelStyle]=useState({fontSize:15,bold:false,italic:false,useAgColor:true});
   const[barLabelStyle,setBarLabelStyle]=useState({fontSize:15,bold:false,italic:false,useAgColor:true});
   const[stickyTaskNames,setStickyTaskNames]=useState(()=>loadPref("projectStickyTaskNames",true));
@@ -10552,6 +10548,8 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
   const daysPerWeek=dayView&&!showWeekends?5:7;
   const dayW=cellW/daysPerWeek;
   const todayX=ganttTodayX(weeks,cellW,daysPerWeek,now);
+  const todayDate=ganttClock(now).date;
+  const gridStyle=ganttGridStyle(cellW,daysPerWeek,dayView,todayIdx,todayDate);
   const DAY_NAMES=["Mo","Di","Mi","Do","Fr","Sa","So"];
   const CELL_STEPS=[32,44,52,68,84,100,120,150,180];
   const zoomIdx=CELL_STEPS.indexOf(cellW)>=0?CELL_STEPS.indexOf(cellW):3;
@@ -11232,7 +11230,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
     isMobile && bereichNav && e("div",{ref:moduleActive?null:navBarRef,style:{height:35,boxSizing:"border-box",flexShrink:0,padding:"4px 10px",background:C.surface2,borderBottom:"1px solid "+C.border}}, bereichNav),
 
     // ── TOOLBAR + SUMMARY ──
-    e("div",{className:topOpen?"topfold-open":"",style:{overflow:"hidden",maxHeight:topOpen?(moduleActive?"35px":(isMobile?(mobOpen?"69px":"34px"):"160px")):"0",transition:"max-height .25s ease",flexShrink:0}},
+    e("div",{style:{overflow:"hidden",maxHeight:moduleActive?"35px":isMobile?(mobOpen?"69px":"34px"):"160px",transition:"max-height .25s ease",flexShrink:0}},
       // ── Mobile Chip-Bar: 3 Sektions-Toggles ──
       isMobile&&!moduleActive&&e("div",{style:{display:"flex",height:34,boxSizing:"border-box",flexShrink:0,gap:6,padding:"5px 10px",background:C.surface,borderBottom:mobOpen?"1px solid "+C.border:"none"}},
         ["ag","tools","stats"].map(s=>{
@@ -11484,7 +11482,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                   e("div",{style:{display:"flex",flex:1}},
                     (showWeekends?[0,1,2,3,4,5,6]:[0,1,2,3,4]).map(d=>{
                       const dd=new Date(w.monday);dd.setUTCDate(dd.getUTCDate()+d);
-                      const isToday2=toISO(dd)===ganttClock(now).iso;
+                      const isToday2=dd.getTime()===todayDate.getTime();
                       const isLast=d===(showWeekends?6:4);
                       return e("div",{key:d,style:{width:dayW,flexShrink:0,display:"flex",flexDirection:"column",alignItems:"center",justifyContent:"center",borderRight:isLast?"none":"1px solid rgba(0,0,0,.07)",background:isToday2?"rgba(22,163,74,.12)":"transparent"}},
                         e("span",{style:{fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",fontSize:8,fontWeight:600,color:isToday2?C.todayLine:d>=5?C.textDim:C.text,lineHeight:1.1}},DAY_NAMES[d]),
@@ -11496,7 +11494,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
           // Gantt-Zeilen
           e("div",{style:{position:"relative"}},
             showToday&&todayX>=0&&e("div",{"data-bz-role":"gantt-today",style:{position:"absolute",top:0,bottom:0,left:todayX,width:2,background:C.todayLine,opacity:.75,zIndex:5,pointerEvents:"none"}},
-              e("div",{style:{position:"absolute",top:0,left:3,fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",fontSize:9,color:C.todayLine,fontWeight:700,whiteSpace:"nowrap",background:"rgba(255,255,255,.85)",padding:"1px 3px",borderRadius:2}},fmtDDMM(ganttClock(now).date))),
+              e("div",{style:{position:"absolute",top:0,left:3,fontFamily:"ui-monospace,SFMono-Regular,Menlo,monospace",fontSize:9,color:C.todayLine,fontWeight:700,whiteSpace:"nowrap",background:"rgba(255,255,255,.85)",padding:"1px 3px",borderRadius:2}},fmtDDMM(todayDate))),
             rows.map((v,ri)=>{
 
               const ghostDy = dragGhost&&dragGhost.id===v.id ? dragGhost.dy : null;            // Balken folgt dem Cursor beim Sortieren
@@ -11530,7 +11528,7 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
               return e("div",{key:v.id,
                 onMouseMove:linkMode?ev=>{const cont=hRef.current;if(!cont)return;const rect=cont.getBoundingClientRect();setDragPos({x:ev.clientX-rect.left+cont.scrollLeft,y:rowMidY});}:undefined,
                 onMouseUp:linkMode&&dragFrom&&dragFrom.id!==v.id?()=>addLinkDependency(dragFrom.id,dragFrom.nr,v.id):undefined,
-                style:{height:ROW_H,width:totalW,display:"flex",alignItems:"center",borderBottom:"1px solid "+C.border,position:"relative",cursor:linkMode?"crosshair":"default",background:editId===v.id&&!linkMode?C.accentBg:rowBg}},
+                style:{height:ROW_H,width:totalW,display:"flex",alignItems:"center",borderBottom:"1px solid "+C.border,position:"relative",cursor:linkMode?"crosshair":"default",backgroundColor:editId===v.id&&!linkMode?C.accentBg:rowBg,...gridStyle}},
                 // Einzelne Einfügelinie an der Drop-Stelle (oben ODER unten)
                 rowDragOver&&rowDragOver.id===v.id&&rowDragOver.pos==="top"&&e("div",{style:{position:"absolute",top:-1,left:0,right:0,height:2,background:C.accent,zIndex:15,pointerEvents:"none"}}),
                 rowDragOver&&rowDragOver.id===v.id&&rowDragOver.pos==="bottom"&&e("div",{style:{position:"absolute",bottom:-1,left:0,right:0,height:2,background:C.accent,zIndex:15,pointerEvents:"none"}}),
@@ -11549,11 +11547,6 @@ function AppPatched({ initV, initAg, projectName, projName: propProjName, onProj
                       e("polygon",{points:left?`11,1 1,${height/2} 11,${height-1}`:`1,1 11,${height/2} 1,${height-1}`,
                         fill:color,fillOpacity:item.isParent?.85:.10+.85*pct/100,stroke:color,strokeOpacity:.5,strokeLinejoin:"round"}));
                   }))),
-                // Gitternetz
-                weeks.map((_,i)=>!dayView
-                  ?e("div",{key:i,style:{width:cellW,height:"100%",flexShrink:0,borderRight:"1px solid "+C.border2,background:ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now)}})
-                  :e("div",{key:i,style:{width:cellW,height:"100%",flexShrink:0,borderRight:"1px solid "+C.border2,display:"flex",background:ganttTodayWeekBackground(i,todayIdx,daysPerWeek,now)}},
-                      (showWeekends?[0,1,2,3,4,5,6]:[0,1,2,3,4]).map(d=>e("div",{key:d,style:{width:dayW,height:"100%",borderRight:d<(daysPerWeek-1)?"1px solid rgba(0,0,0,.05)":"none"}})))),
                 // ── BALKEN: pro Render-Item einen ──
                 ...renderItems.map((item, idx)=>{
                   const startD=parseISO(item.start);
